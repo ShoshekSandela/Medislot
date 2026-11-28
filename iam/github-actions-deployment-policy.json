@@ -460,10 +460,17 @@
       "Resource": "arn:aws:scheduler:ap-southeast-2:292341339141:schedule/default/medislot-dev-*"
     },
     {
+      "Sid": "AllowMediSlotCloudWatchPutMetricAlarm",
+      "Effect": "Allow",
+      "Action": [
+        "cloudwatch:PutMetricAlarm"
+      ],
+      "Resource": "*"
+    },
+    {
       "Sid": "ManageMediSlotCloudWatchAlarms",
       "Effect": "Allow",
       "Action": [
-        "cloudwatch:PutMetricAlarm",
         "cloudwatch:DeleteAlarms",
         "cloudwatch:ListTagsForResource",
         "cloudwatch:TagResource",
