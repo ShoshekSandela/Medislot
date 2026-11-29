@@ -685,25 +685,14 @@
                 "cloudformation:DeleteStack",
                 "cloudformation:ContinueUpdateRollback",
                 "cloudformation:CreateChangeSet",
-                "cloudformation:ListChangeSets"
-              ],
-              "Resource": [
-                {
-                  "Fn::Sub": "arn:aws:cloudformation:ap-southeast-2:${AWS::AccountId}:stack/medislot-*/*"
-                }
-              ]
-            },
-            {
-              "Sid": "CloudFormationMediSlotChangeSets",
-              "Effect": "Allow",
-              "Action": [
+                "cloudformation:ListChangeSets",
                 "cloudformation:DescribeChangeSet",
                 "cloudformation:ExecuteChangeSet",
                 "cloudformation:DeleteChangeSet"
               ],
               "Resource": [
                 {
-                  "Fn::Sub": "arn:aws:cloudformation:ap-southeast-2:${AWS::AccountId}:changeSet/*"
+                  "Fn::Sub": "arn:aws:cloudformation:ap-southeast-2:${AWS::AccountId}:stack/medislot-*/*"
                 }
               ]
             },
