@@ -124,7 +124,7 @@ jobs:
 
       - name: Deploy Messaging Stack
         run: |
-          aws cloudformation deploy \
+          bash scripts/deploy-cloudformation-stack.sh \
             --template-file cloudformation/messaging-stack.yaml \
             --stack-name "$MESSAGING_STACK_NAME" \
             --region "$AWS_REGION" \
@@ -205,7 +205,7 @@ jobs:
 
       - name: Deploy Network Stack
         run: |
-          aws cloudformation deploy \
+          bash scripts/deploy-cloudformation-stack.sh \
             --template-file cloudformation/network-stack.yaml \
             --stack-name "$NETWORK_STACK_NAME" \
             --region "$AWS_REGION" \
@@ -273,7 +273,7 @@ jobs:
 
       - name: Deploy Data Stack
         run: |
-          aws cloudformation deploy \
+          bash scripts/deploy-cloudformation-stack.sh \
             --template-file cloudformation/data-stack.yaml \
             --stack-name "$DATA_STACK_NAME" \
             --region "$AWS_REGION" \
@@ -355,7 +355,7 @@ jobs:
 
       - name: Deploy IAM Stack
         run: |
-          aws cloudformation deploy \
+          bash scripts/deploy-cloudformation-stack.sh \
             --template-file cloudformation/iam-stack.yaml \
             --stack-name "$IAM_STACK_NAME" \
             --region "$AWS_REGION" \
@@ -536,7 +536,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          aws cloudformation deploy \
+          bash scripts/deploy-cloudformation-stack.sh \
             --template-file cloudformation/application-stack.yaml \
             --stack-name "$APPLICATION_STACK_NAME" \
             --region "$AWS_REGION" \
@@ -672,7 +672,7 @@ jobs:
       - name: Deploy Frontend CloudFormation Stack
         run: |
           set -euo pipefail
-          aws cloudformation deploy \
+          bash scripts/deploy-cloudformation-stack.sh \
             --template-file cloudformation/frontend-stack.yaml \
             --stack-name "$FRONTEND_STACK_NAME" \
             --region "$AWS_REGION" \
@@ -794,7 +794,7 @@ jobs:
 
       - name: Deploy Monitoring Stack
         run: |
-          aws cloudformation deploy \
+          bash scripts/deploy-cloudformation-stack.sh \
             --template-file cloudformation/monitoring-stack.yaml \
             --stack-name "$MONITORING_STACK_NAME" \
             --region "$AWS_REGION" \
