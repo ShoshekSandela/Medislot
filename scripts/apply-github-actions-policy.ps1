@@ -79,22 +79,34 @@ if ($savedStatement.Count -ne 1 -or
     throw "The saved inline policy does not contain the required PutMetricAlarm Allow statement."
 }
 
-Write-Host "Simulating the exact failed alarm permission..." -ForegroundColor Cyan
-$simulation = Invoke-Aws -Arguments @(
-    "iam", "simulate-principal-policy",
-    "--policy-source-arn", "arn:aws:iam::$ExpectedAccount`:role/$RoleName",
-    "--action-names", "cloudwatch:PutMetricAlarm",
-    "--resource-arns", "arn:aws:cloudwatch:$Region`:$ExpectedAccount`:alarm:medislot-dev-dlq-waitlist",
-    "--region", $Region,
-    "--output", "json"
-) | ConvertFrom-Json
+Write-Host "Simulating the exact failed alarm and related MediSlot alarms..." -ForegroundColor Cyan
+$alarmNames = @(
+    "medislot-dev-dlq-notifications",
+    "medislot-dev-dlq-waitlist",
+    "medislot-dev-api-5xx-rate",
+    "medislot-dev-appointment-error-rate"
+)
 
-$decision = $simulation.EvaluationResults[0].EvalDecision
-if ($decision -ne "allowed") {
-    $detail = $simulation.EvaluationResults[0] | ConvertTo-Json -Depth 10
-    throw "PutMetricAlarm is still not effectively allowed (EvalDecision=$decision). Check permissions boundary, Organizations SCP, and explicit denies.`n$detail"
+foreach ($alarmName in $alarmNames) {
+    $alarmArn = "arn:aws:cloudwatch:$Region`:$ExpectedAccount`:alarm:$alarmName"
+    $simulation = Invoke-Aws -Arguments @(
+        "iam", "simulate-principal-policy",
+        "--policy-source-arn", "arn:aws:iam::$ExpectedAccount`:role/$RoleName",
+        "--action-names", "cloudwatch:PutMetricAlarm",
+        "--resource-arns", $alarmArn,
+        "--region", $Region,
+        "--output", "json"
+    ) | ConvertFrom-Json
+
+    $result = $simulation.EvaluationResults[0]
+    $decision = $result.EvalDecision
+    Write-Host "$alarmName : $decision"
+    if ($decision -ne "allowed") {
+        $detail = $result | ConvertTo-Json -Depth 10
+        throw "PutMetricAlarm is not effectively allowed for $alarmName (EvalDecision=$decision). Check permissions boundary, Organizations SCP, and explicit denies.`n$detail"
+    }
 }
 
-Write-Host "SUCCESS: IAM saved the policy and the simulator returned allowed for medislot-dev-dlq-waitlist." -ForegroundColor Green
+Write-Host "SUCCESS: IAM saved the policy and PutMetricAlarm is allowed for the Notification DLQ and related alarms." -ForegroundColor Green
 Write-Host "Now rerun the failed GitHub Actions deployment." -ForegroundColor Yellow
 Write-Host "If the workflow still gets AccessDenied, confirm AWS_ROLE_ARN points to arn:aws:iam::$ExpectedAccount`:role/$RoleName and check any SCP/permissions boundary." -ForegroundColor Yellow
