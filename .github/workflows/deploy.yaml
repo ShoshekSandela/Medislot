@@ -26,6 +26,11 @@ env:
   MESSAGING_STACK_NAME: medislot-messaging-dev
   MONITORING_STACK_NAME: medislot-monitoring-dev
 
+  # Every CloudFormation deploy runs as this role (created by the one-time bootstrap
+  # stack in cloudformation/deployment-execution-role-stack.json). The GitHub role
+  # itself only needs permission to start deployments, so it never touches resources.
+  CFN_EXECUTION_ROLE_ARN: arn:aws:iam::292341339141:role/medislot-cloudformation-execution-role
+
 
 jobs:
 
@@ -59,6 +64,30 @@ jobs:
           PYTHONPATH: frontend
         run: |
           python -m pytest tests/ frontend/tests/ -q
+
+  # ==========================================================
+  # JOB 0B - PERMISSION PREFLIGHT (fails fast, touches no stacks)
+  # ==========================================================
+
+  verify-deploy-permissions:
+    name: Verify CloudFormation Execution Role Permissions
+    runs-on: ubuntu-latest
+    needs: test-lambdas
+
+    steps:
+
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Check execution role covers every MediSlot resource
+        shell: bash
+        run: bash scripts/verify-cfn-execution-role.sh
 
   # ==========================================================
   # JOB 1B - MESSAGING STACK (SNS, SQS, EventBridge rules)
@@ -100,6 +129,7 @@ jobs:
             --stack-name "$MESSAGING_STACK_NAME" \
             --region "$AWS_REGION" \
             --parameter-overrides Environment=dev \
+            --role-arn "$CFN_EXECUTION_ROLE_ARN" \
             --no-fail-on-empty-changeset
 
       - name: Get Messaging Outputs
@@ -133,7 +163,9 @@ jobs:
   deploy-network:
     name: Deploy Network Stack
     runs-on: ubuntu-latest
-    needs: test-lambdas
+    needs:
+      - test-lambdas
+      - verify-deploy-permissions
 
     outputs:
       vpc_id: ${{ steps.outputs.outputs.vpc_id }}
@@ -178,6 +210,7 @@ jobs:
             --stack-name "$NETWORK_STACK_NAME" \
             --region "$AWS_REGION" \
             --parameter-overrides Environment=dev \
+            --role-arn "$CFN_EXECUTION_ROLE_ARN" \
             --no-fail-on-empty-changeset
 
       - name: Get Network Outputs
@@ -249,6 +282,7 @@ jobs:
               VpcId="${{ needs.deploy-network.outputs.vpc_id }}" \
               PrivateDatabaseSubnetIds="${{ needs.deploy-network.outputs.private_subnet_a_id }},${{ needs.deploy-network.outputs.private_subnet_b_id }}" \
               ApplicationSecurityGroupId="${{ needs.deploy-network.outputs.lambda_security_group_id }}" \
+            --role-arn "$CFN_EXECUTION_ROLE_ARN" \
             --no-fail-on-empty-changeset
 
       - name: Get Data Outputs
@@ -329,6 +363,7 @@ jobs:
               Environment=dev \
               ProfilePhotosBucketArn="${{ needs.deploy-data.outputs.application_files_bucket_arn }}" \
             --capabilities CAPABILITY_NAMED_IAM \
+            --role-arn "$CFN_EXECUTION_ROLE_ARN" \
             --no-fail-on-empty-changeset
 
       - name: Get IAM Outputs
@@ -541,6 +576,7 @@ jobs:
               HoldOffersTableName=medislot-dev-hold-offers \
               DispatchLogTableName=medislot-dev-dispatch-log \
             --capabilities CAPABILITY_NAMED_IAM \
+            --role-arn "$CFN_EXECUTION_ROLE_ARN" \
             --no-fail-on-empty-changeset
   # ==========================================================
   # JOB 5 - FRONTEND STACK
@@ -646,6 +682,7 @@ jobs:
               FrontendCodeBucket="${{ needs.deploy-data.outputs.application_files_bucket }}" \
               FrontendCodeKey="${{ steps.frontend-package.outputs.zip_key }}" \
             --capabilities CAPABILITY_NAMED_IAM \
+            --role-arn "$CFN_EXECUTION_ROLE_ARN" \
             --no-fail-on-empty-changeset
 
       - name: Get Frontend Stack Outputs
@@ -745,6 +782,10 @@ jobs:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
+      - name: Recover Failed Monitoring Stack
+        shell: bash
+        run: bash scripts/recover-failed-stack.sh "$MONITORING_STACK_NAME"
+
       - name: Validate Monitoring Stack
         run: |
           aws cloudformation validate-template \
@@ -761,4 +802,5 @@ jobs:
               Environment=dev \
               AlarmTopicArn="${{ needs.deploy-messaging.outputs.alarms_topic_arn }}" \
               DatabaseInstanceIdentifier=medislot-dev-mysql \
+            --role-arn "$CFN_EXECUTION_ROLE_ARN" \
             --no-fail-on-empty-changeset
