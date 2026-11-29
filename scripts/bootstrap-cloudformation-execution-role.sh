@@ -8,7 +8,7 @@
 set -euo pipefail
 
 REGION="${AWS_REGION:-ap-southeast-2}"
-ACCOUNT="292341339141"
+ACCOUNT="${AWS_ACCOUNT_ID:-781367205551}"
 STACK_NAME="medislot-deployment-bootstrap"
 GITHUB_ROLE="MediSlot-GitHubActions-Role"
 TEMPLATE="cloudformation/deployment-execution-role-stack.json"

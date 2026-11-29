@@ -29,7 +29,7 @@ env:
   # Every CloudFormation deploy runs as this role (created by the one-time bootstrap
   # stack in cloudformation/deployment-execution-role-stack.json). The GitHub role
   # itself only needs permission to start deployments, so it never touches resources.
-  CFN_EXECUTION_ROLE_ARN: arn:aws:iam::292341339141:role/medislot-cloudformation-execution-role
+  CFN_EXECUTION_ROLE_ARN: arn:aws:iam::781367205551:role/medislot-cloudformation-execution-role
 
 
 jobs:

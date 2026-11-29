@@ -67,7 +67,9 @@
                 "dynamodb:UpdateTableReplicaAutoScaling"
               ],
               "Resource": [
-                "arn:aws:dynamodb:ap-southeast-2:292341339141:table/medislot-*"
+                {
+                  "Fn::Sub": "arn:aws:dynamodb:ap-southeast-2:${AWS::AccountId}:table/medislot-*"
+                }
               ]
             },
             {
@@ -95,8 +97,12 @@
                 "rds:DeleteDBSubnetGroup"
               ],
               "Resource": [
-                "arn:aws:rds:ap-southeast-2:292341339141:db:medislot-*",
-                "arn:aws:rds:ap-southeast-2:292341339141:subgrp:medislot-*"
+                {
+                  "Fn::Sub": "arn:aws:rds:ap-southeast-2:${AWS::AccountId}:db:medislot-*"
+                },
+                {
+                  "Fn::Sub": "arn:aws:rds:ap-southeast-2:${AWS::AccountId}:subgrp:medislot-*"
+                }
               ]
             },
             {
@@ -169,8 +175,12 @@
                 "secretsmanager:RotateSecret"
               ],
               "Resource": [
-                "arn:aws:secretsmanager:ap-southeast-2:292341339141:secret:medislot/*",
-                "arn:aws:secretsmanager:ap-southeast-2:292341339141:secret:rds!db-*"
+                {
+                  "Fn::Sub": "arn:aws:secretsmanager:ap-southeast-2:${AWS::AccountId}:secret:medislot/*"
+                },
+                {
+                  "Fn::Sub": "arn:aws:secretsmanager:ap-southeast-2:${AWS::AccountId}:secret:rds!db-*"
+                }
               ]
             },
             {
@@ -221,7 +231,9 @@
                 "lambda:ListTags"
               ],
               "Resource": [
-                "arn:aws:lambda:ap-southeast-2:292341339141:function:medislot-*"
+                {
+                  "Fn::Sub": "arn:aws:lambda:ap-southeast-2:${AWS::AccountId}:function:medislot-*"
+                }
               ]
             },
             {
@@ -265,7 +277,9 @@
                 "states:ListTagsForResource"
               ],
               "Resource": [
-                "arn:aws:states:ap-southeast-2:292341339141:stateMachine:medislot-*"
+                {
+                  "Fn::Sub": "arn:aws:states:ap-southeast-2:${AWS::AccountId}:stateMachine:medislot-*"
+                }
               ]
             },
             {
@@ -285,7 +299,9 @@
                 "events:UntagResource"
               ],
               "Resource": [
-                "arn:aws:events:ap-southeast-2:292341339141:rule/medislot-*"
+                {
+                  "Fn::Sub": "arn:aws:events:ap-southeast-2:${AWS::AccountId}:rule/medislot-*"
+                }
               ]
             },
             {
@@ -301,7 +317,9 @@
                 "scheduler:UntagResource"
               ],
               "Resource": [
-                "arn:aws:scheduler:ap-southeast-2:292341339141:schedule/*/medislot-*"
+                {
+                  "Fn::Sub": "arn:aws:scheduler:ap-southeast-2:${AWS::AccountId}:schedule/*/medislot-*"
+                }
               ]
             },
             {
@@ -324,8 +342,12 @@
                 "sns:ListSubscriptionsByTopic"
               ],
               "Resource": [
-                "arn:aws:sns:ap-southeast-2:292341339141:medislot-*",
-                "arn:aws:sns:ap-southeast-2:292341339141:medislot-*:*"
+                {
+                  "Fn::Sub": "arn:aws:sns:ap-southeast-2:${AWS::AccountId}:medislot-*"
+                },
+                {
+                  "Fn::Sub": "arn:aws:sns:ap-southeast-2:${AWS::AccountId}:medislot-*:*"
+                }
               ]
             },
             {
@@ -345,7 +367,9 @@
                 "sqs:ListDeadLetterSourceQueues"
               ],
               "Resource": [
-                "arn:aws:sqs:ap-southeast-2:292341339141:medislot-*"
+                {
+                  "Fn::Sub": "arn:aws:sqs:ap-southeast-2:${AWS::AccountId}:medislot-*"
+                }
               ]
             },
             {
@@ -361,7 +385,9 @@
                 "ssm:ListTagsForResource"
               ],
               "Resource": [
-                "arn:aws:ssm:ap-southeast-2:292341339141:parameter/medislot/*"
+                {
+                  "Fn::Sub": "arn:aws:ssm:ap-southeast-2:${AWS::AccountId}:parameter/medislot/*"
+                }
               ]
             },
             {
@@ -401,10 +427,18 @@
                 "logs:ListTagsLogGroup"
               ],
               "Resource": [
-                "arn:aws:logs:ap-southeast-2:292341339141:log-group:/aws/apigateway/medislot-*",
-                "arn:aws:logs:ap-southeast-2:292341339141:log-group:/aws/apigateway/medislot-*:*",
-                "arn:aws:logs:ap-southeast-2:292341339141:log-group:/aws/lambda/medislot-*",
-                "arn:aws:logs:ap-southeast-2:292341339141:log-group:/aws/lambda/medislot-*:*"
+                {
+                  "Fn::Sub": "arn:aws:logs:ap-southeast-2:${AWS::AccountId}:log-group:/aws/apigateway/medislot-*"
+                },
+                {
+                  "Fn::Sub": "arn:aws:logs:ap-southeast-2:${AWS::AccountId}:log-group:/aws/apigateway/medislot-*:*"
+                },
+                {
+                  "Fn::Sub": "arn:aws:logs:ap-southeast-2:${AWS::AccountId}:log-group:/aws/lambda/medislot-*"
+                },
+                {
+                  "Fn::Sub": "arn:aws:logs:ap-southeast-2:${AWS::AccountId}:log-group:/aws/lambda/medislot-*:*"
+                }
               ]
             },
             {
@@ -429,7 +463,9 @@
                 "cloudwatch:ListTagsForResource"
               ],
               "Resource": [
-                "arn:aws:cloudwatch:ap-southeast-2:292341339141:alarm:medislot-*"
+                {
+                  "Fn::Sub": "arn:aws:cloudwatch:ap-southeast-2:${AWS::AccountId}:alarm:medislot-*"
+                }
               ]
             },
             {
@@ -441,7 +477,9 @@
                 "cloudwatch:DeleteDashboards"
               ],
               "Resource": [
-                "arn:aws:cloudwatch::292341339141:dashboard/medislot-*"
+                {
+                  "Fn::Sub": "arn:aws:cloudwatch::${AWS::AccountId}:dashboard/medislot-*"
+                }
               ]
             },
             {
@@ -491,7 +529,9 @@
                 "iam:ListRoleTags"
               ],
               "Resource": [
-                "arn:aws:iam::292341339141:role/medislot-*"
+                {
+                  "Fn::Sub": "arn:aws:iam::${AWS::AccountId}:role/medislot-*"
+                }
               ]
             },
             {
@@ -508,7 +548,9 @@
                 "iam:ListInstanceProfileTags"
               ],
               "Resource": [
-                "arn:aws:iam::292341339141:instance-profile/medislot-*"
+                {
+                  "Fn::Sub": "arn:aws:iam::${AWS::AccountId}:instance-profile/medislot-*"
+                }
               ]
             },
             {
@@ -530,7 +572,9 @@
                 "iam:PassRole"
               ],
               "Resource": [
-                "arn:aws:iam::292341339141:role/medislot-*"
+                {
+                  "Fn::Sub": "arn:aws:iam::${AWS::AccountId}:role/medislot-*"
+                }
               ],
               "Condition": {
                 "StringEquals": {
@@ -551,7 +595,9 @@
                 "iam:CreateServiceLinkedRole"
               ],
               "Resource": [
-                "arn:aws:iam::292341339141:role/aws-service-role/*"
+                {
+                  "Fn::Sub": "arn:aws:iam::${AWS::AccountId}:role/aws-service-role/*"
+                }
               ],
               "Condition": {
                 "StringEquals": {
@@ -642,7 +688,9 @@
                 "cloudformation:ListChangeSets"
               ],
               "Resource": [
-                "arn:aws:cloudformation:ap-southeast-2:292341339141:stack/medislot-*/*"
+                {
+                  "Fn::Sub": "arn:aws:cloudformation:ap-southeast-2:${AWS::AccountId}:stack/medislot-*/*"
+                }
               ]
             },
             {
@@ -654,7 +702,9 @@
                 "cloudformation:DeleteChangeSet"
               ],
               "Resource": [
-                "arn:aws:cloudformation:ap-southeast-2:292341339141:changeSet/*"
+                {
+                  "Fn::Sub": "arn:aws:cloudformation:ap-southeast-2:${AWS::AccountId}:changeSet/*"
+                }
               ]
             },
             {
@@ -680,7 +730,9 @@
                 "ssm:AddTagsToResource"
               ],
               "Resource": [
-                "arn:aws:ssm:ap-southeast-2:292341339141:parameter/medislot/*/jwt/signing-secret"
+                {
+                  "Fn::Sub": "arn:aws:ssm:ap-southeast-2:${AWS::AccountId}:parameter/medislot/*/jwt/signing-secret"
+                }
               ]
             },
             {
@@ -702,7 +754,9 @@
               ],
               "Resource": [
                 "arn:aws:ssm:ap-southeast-2::document/AWS-RunShellScript",
-                "arn:aws:ec2:ap-southeast-2:292341339141:instance/*"
+                {
+                  "Fn::Sub": "arn:aws:ec2:ap-southeast-2:${AWS::AccountId}:instance/*"
+                }
               ]
             },
             {
@@ -747,7 +801,9 @@
                 "iam:PassRole"
               ],
               "Resource": [
-                "arn:aws:iam::292341339141:role/medislot-cloudformation-execution-role"
+                {
+                  "Fn::Sub": "arn:aws:iam::${AWS::AccountId}:role/medislot-cloudformation-execution-role"
+                }
               ],
               "Condition": {
                 "StringEquals": {

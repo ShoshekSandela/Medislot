@@ -9,7 +9,7 @@
 set -euo pipefail
 
 REGION="${AWS_REGION:-ap-southeast-2}"
-ACCOUNT="292341339141"
+ACCOUNT="${AWS_ACCOUNT_ID:-781367205551}"
 ENV_NAME="dev"
 ROLE_ARN="${CFN_EXECUTION_ROLE_ARN:-arn:aws:iam::${ACCOUNT}:role/medislot-cloudformation-execution-role}"
 
