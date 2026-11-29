@@ -150,7 +150,7 @@ Resources:
             Stat: Sum
           ReturnData: false
         - Id: rate
-          Expression: 100 * errors / MAX([errors, requests, 1])
+          Expression: IF(requests > 0, 100 * FILL(errors, 0) / requests, 0)
           Label: 5xx percent
           ReturnData: true
       AlarmActions:
@@ -227,7 +227,7 @@ Resources:
             Stat: Sum
           ReturnData: false
         - Id: rate
-          Expression: 100 * errors / MAX([errors, invocations, 1])
+          Expression: IF(invocations > 0, 100 * FILL(errors, 0) / invocations, 0)
           ReturnData: true
       AlarmActions:
         - !Ref AlarmTopicArn
@@ -265,7 +265,7 @@ Resources:
             Stat: Sum
           ReturnData: false
         - Id: rate
-          Expression: 100 * errors / MAX([errors, invocations, 1])
+          Expression: IF(invocations > 0, 100 * FILL(errors, 0) / invocations, 0)
           ReturnData: true
       AlarmActions:
         - !Ref AlarmTopicArn
