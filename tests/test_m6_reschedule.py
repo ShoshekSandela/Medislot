@@ -309,6 +309,12 @@ def test_appointment_lambda_delegates_patch_to_reschedule(monkeypatch):
     monkeypatch.setenv("RESCHEDULE_STATE_MACHINE_ARN", "arn:sm")
     sfn = FakeSfn()
     monkeypatch.setattr(rs, "get_sfn", lambda: sfn)
+    # The saga starter now reads the appointment's persisted reschedule_count
+    # before naming the Step Functions execution. Keep this proxy test isolated
+    # from AWS Secrets Manager/RDS by supplying the same in-memory DB used by
+    # the other reschedule tests.
+    db = FakeDB(appointment_row())
+    monkeypatch.setattr(appt, "connect_db", db.connect)
     event = patch_event(1, iso(TARGET_START))
     event["httpMethod"] = "PATCH"
     context = type("Ctx", (), {"aws_request_id": "req-1"})()
