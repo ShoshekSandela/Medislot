@@ -650,8 +650,14 @@ class OutcomeConnection:
 @pytest.mark.parametrize("outcome", ["COMPLETED", "NO_SHOW"])
 def test_doctor_can_record_outcome_without_changing_slot_seats(monkeypatch, outcome):
     now = datetime.now(appointment.IST).replace(tzinfo=None)
+    published = []
+    monkeypatch.setattr(
+        appointment, "publish_event",
+        lambda name, detail: published.append((name, detail)) or True,
+    )
     connection = OutcomeConnection({
         "appointment_id": 71,
+        "patient_id": 7,
         "doctor_id": 42,
         "start_at_ist": now - timedelta(minutes=1),
         "end_at_ist": now + timedelta(minutes=59),
@@ -667,6 +673,8 @@ def test_doctor_can_record_outcome_without_changing_slot_seats(monkeypatch, outc
     assert connection.committed is True
     assert connection.closed is True
     assert "UPDATE appointments" in connection.cursor_instance.last_sql
+    assert published[0][0] == ("AppointmentCompleted" if outcome == "COMPLETED" else "AppointmentNoShow")
+    assert published[0][1]["patient_id"] == 7
     # No DynamoDB seat release or cancellation code is invoked by this operation.
 
 

@@ -315,8 +315,13 @@ def test_booking_history_exposes_reschedule_count_and_patient_ui_displays_it():
     patient_template = (
         project_root / "frontend/app/templates/components/patient_dashboard.html"
     ).read_text()
+    doctor_source = (project_root / "lambdas/doctor/doctor.py").read_text()
+    doctor_template = (project_root / "frontend/app/templates/doctor_page.html").read_text()
 
     assert "a.reschedule_count, a.created_at" in appointment_source
     assert "booking.reschedule_count|default(0)|int > 0" in patient_template
     assert "Rescheduled</span>" in patient_template
+    assert "a.start_at_ist, a.end_at_ist, a.status, a.reschedule_count" in doctor_source
+    assert "p.reschedule_count|default(0)|int > 0" in doctor_template
+    assert "a.reschedule_count|default(0)|int > 0" in doctor_template
 

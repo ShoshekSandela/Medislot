@@ -35,12 +35,12 @@ def test_booking_notifies_patient_and_doctor_once_each(sent):
     assert sorted(topic for topic, _, _ in sent) == ["arn:doctor", "arn:patient"]
 
 
-def test_doctor_cancellation_notifies_only_the_patient(sent):
+def test_doctor_cancellation_notifies_both_parties(sent):
     log = repos.MemoryDispatchLog()
     notify.dispatch("AppointmentCancelled",
                     {"appointment_id": 9, "status": "CANCELLED_BY_DOCTOR"},
                     dispatch_log=log, publish=lambda t, m, e: sent.append((t, e, m)), now_epoch=1)
-    assert [topic for topic, _, _ in sent] == ["arn:patient"]
+    assert sorted(topic for topic, _, _ in sent) == ["arn:doctor", "arn:patient"]
 
 
 def test_patient_cancellation_notifies_both(sent):
@@ -95,12 +95,12 @@ def test_reminder_dispatcher_run_twice_sends_once(sent):
                          now_epoch=10)
     second = reminder.run(rows, now, dispatch_log=log, publish=lambda t, m, e: sent.append((t, e, m)),
                           now_epoch=11)
-    assert first == 1 and second == 0  # each reminder is dispatched once to the patient
-    assert len(sent) == 1
+    assert first == 2 and second == 0  # one reminder each for patient and doctor
+    assert sorted(topic for topic, _, _ in sent) == ["arn:doctor", "arn:patient"]
 
 
 class NoShowDB:
-    """Applies the sweeper's UPDATE to in-memory rows so a second run sees the result."""
+    """Applies the sweeper SELECT/conditional UPDATE to in-memory rows."""
 
     def __init__(self, rows, now):
         self.rows = rows
@@ -112,6 +112,7 @@ class NoShowDB:
 
         class Cursor:
             rowcount = 0
+            result = []
 
             def __enter__(self):
                 return self
@@ -120,13 +121,24 @@ class NoShowDB:
                 return False
 
             def execute(self, sql, params=()):
-                assert "status = 'CONFIRMED'" in sql and "end_at_ist" in sql
-                grace = timedelta(minutes=params[0])
-                self.rowcount = 0
-                for row in db.rows:
-                    if row["status"] == "CONFIRMED" and row["end_at_ist"] + grace <= db.now:
-                        row["status"] = "NO_SHOW"
-                        self.rowcount += 1
+                if sql.lstrip().startswith("SELECT"):
+                    grace = timedelta(minutes=params[0])
+                    self.result = [
+                        row for row in db.rows
+                        if row["status"] == "CONFIRMED"
+                        and row["end_at_ist"] + grace <= db.now
+                    ]
+                    self.rowcount = len(self.result)
+                else:
+                    appointment_id = int(params[0])
+                    self.rowcount = 0
+                    for row in db.rows:
+                        if row["appointment_id"] == appointment_id and row["status"] == "CONFIRMED":
+                            row["status"] = "NO_SHOW"
+                            self.rowcount = 1
+
+            def fetchall(self):
+                return list(self.result)
 
         class Connection:
             def cursor(self):
@@ -145,11 +157,16 @@ class NoShowDB:
 
 def test_no_show_sweeper_marks_stale_appointments_and_is_idempotent(monkeypatch):
     monkeypatch.setattr(appt, "emit_metric", lambda *a, **k: None)
+    events = []
+    monkeypatch.setattr(appt, "publish_event", lambda name, detail: events.append((name, detail)) or True)
     now = datetime(2026, 12, 1, 12, 0)
     rows = [
-        {"appointment_id": 1, "status": "CONFIRMED", "end_at_ist": now - timedelta(minutes=45)},
-        {"appointment_id": 2, "status": "CONFIRMED", "end_at_ist": now - timedelta(minutes=10)},
-        {"appointment_id": 3, "status": "COMPLETED", "end_at_ist": now - timedelta(hours=3)},
+        {"appointment_id": 1, "patient_id": 7, "doctor_id": 42, "status": "CONFIRMED",
+         "start_at_ist": now - timedelta(hours=1), "end_at_ist": now - timedelta(minutes=45)},
+        {"appointment_id": 2, "patient_id": 8, "doctor_id": 42, "status": "CONFIRMED",
+         "start_at_ist": now - timedelta(minutes=20), "end_at_ist": now - timedelta(minutes=10)},
+        {"appointment_id": 3, "patient_id": 9, "doctor_id": 42, "status": "COMPLETED",
+         "start_at_ist": now - timedelta(hours=4), "end_at_ist": now - timedelta(hours=3)},
     ]
     db = NoShowDB(rows, now)
     monkeypatch.setattr(appt, "connect_db", db.connect)
@@ -158,11 +175,37 @@ def test_no_show_sweeper_marks_stale_appointments_and_is_idempotent(monkeypatch)
     assert rows[0]["status"] == "NO_SHOW"
     assert rows[1]["status"] == "CONFIRMED"
     assert rows[2]["status"] == "COMPLETED"
+    assert [name for name, _ in events] == ["AppointmentNoShow"]
+    assert events[0][1]["appointment_id"] == 1
 
 
-def test_reminders_notify_patient_only_per_frozen_rule_set():
-    assert notify.roles_for("ReminderDue", {"appointment_id": 1}) == ["patient"]
+def test_outcome_events_notify_both_patient_and_doctor():
+    assert notify.roles_for("AppointmentCompleted", {"appointment_id": 1}) == ["patient", "doctor"]
+    assert notify.roles_for("AppointmentNoShow", {"appointment_id": 1}) == ["patient", "doctor"]
 
+
+def test_reminders_notify_patient_and_doctor():
+    assert notify.roles_for("ReminderDue", {"appointment_id": 1}) == ["patient", "doctor"]
+
+
+
+
+def test_missing_sender_parameter_reports_exact_setup_command(monkeypatch):
+    from botocore.exceptions import ClientError
+
+    class MissingParameterSSM:
+        def get_parameter(self, **kwargs):
+            raise ClientError(
+                {"Error": {"Code": "ParameterNotFound", "Message": "not found"}},
+                "GetParameter",
+            )
+
+    monkeypatch.setattr(notify, "_ssm", MissingParameterSSM())
+    monkeypatch.setattr(notify, "_email_from", None)
+    monkeypatch.setenv("ENVIRONMENT", "dev")
+    with pytest.raises(RuntimeError, match=r"/medislot/dev/notifications/from-email") as error:
+        notify._sender_address()
+    assert "scripts/setup-email-notifications.sh" in str(error.value)
 
 
 def test_email_failure_retries_email_without_republishing_sns(sent, monkeypatch):

@@ -14,6 +14,7 @@ import time
 from email.message import EmailMessage
 
 import boto3
+from botocore.exceptions import ClientError
 
 from lambdas.appointment import appointment as appt
 from lambdas.common import repos
@@ -41,17 +42,15 @@ _smtp_credentials = None
 
 def roles_for(detail_type, detail):
     """Recipients from the Frozen Rule Set notification table."""
-    if detail_type in {"AppointmentBooked", "AppointmentRescheduled"}:
+    if detail_type in {"AppointmentBooked", "AppointmentRescheduled", "AppointmentCompleted", "AppointmentNoShow"}:
         return ["patient", "doctor"]
     if detail_type == "AppointmentCancelled":
-        if str(detail.get("status", "")).upper() == "CANCELLED_BY_DOCTOR":
-            return ["patient"]
         return ["patient", "doctor"]
     if detail_type in {"WaitlistOfferIssued", "WaitlistOfferExpired"}:
+        # Offers contain a patient-specific action and must not be sent to the doctor.
         return ["patient"]
     if detail_type == "ReminderDue":
-        # Frozen Rule Set: reminders are sent to the patient only.
-        return ["patient"]
+        return ["patient", "doctor"]
     return []
 
 
@@ -154,7 +153,18 @@ def _sender_address():
         return _email_from
     if _ssm is None:
         _ssm = boto3.client("ssm", region_name=REGION)
-    response = _ssm.get_parameter(Name=EMAIL_FROM_PARAMETER, WithDecryption=True)
+    try:
+        response = _ssm.get_parameter(Name=EMAIL_FROM_PARAMETER, WithDecryption=True)
+    except ClientError as error:
+        code = error.response.get("Error", {}).get("Code")
+        if code == "ParameterNotFound":
+            raise RuntimeError(
+                f"SES sender parameter is missing: {EMAIL_FROM_PARAMETER} "
+                f"(region {REGION}). Run "
+                f"AWS_REGION={REGION} ENVIRONMENT={os.environ.get('ENVIRONMENT', 'dev')} "
+                "bash scripts/setup-email-notifications.sh from the repository root."
+            ) from error
+        raise
     _email_from = response["Parameter"]["Value"].strip()
     if not _email_from or "@" not in _email_from:
         raise RuntimeError("The SES sender email SSM parameter is empty or invalid")
@@ -196,6 +206,8 @@ def _email_content(role, event_type, detail, recipient):
         "WaitlistOfferIssued": "A waitlist slot is available",
         "WaitlistOfferExpired": "Your waitlist offer has expired",
         "ReminderDue": "Appointment reminder",
+        "AppointmentCompleted": "Appointment completed",
+        "AppointmentNoShow": "Appointment marked as no-show",
     }
     title = labels.get(event_type, event_type.replace("_", " ").title())
     appointment_id = detail.get("appointment_id")
@@ -228,7 +240,18 @@ def _smtp_authentication():
         return _smtp_credentials
     if _ssm is None:
         _ssm = boto3.client("ssm", region_name=REGION)
-    response = _ssm.get_parameter(Name=SMTP_CREDENTIALS_PARAMETER, WithDecryption=True)
+    try:
+        response = _ssm.get_parameter(Name=SMTP_CREDENTIALS_PARAMETER, WithDecryption=True)
+    except ClientError as error:
+        code = error.response.get("Error", {}).get("Code")
+        if code == "ParameterNotFound":
+            raise RuntimeError(
+                f"SES SMTP credentials parameter is missing: {SMTP_CREDENTIALS_PARAMETER} "
+                f"(region {REGION}). Run "
+                f"AWS_REGION={REGION} ENVIRONMENT={os.environ.get('ENVIRONMENT', 'dev')} "
+                "bash scripts/setup-email-notifications.sh from the repository root."
+            ) from error
+        raise
     try:
         credentials = json.loads(response["Parameter"]["Value"])
         username = credentials["username"].strip()

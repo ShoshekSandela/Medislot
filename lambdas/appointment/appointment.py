@@ -1151,7 +1151,7 @@ def mark_appointment_outcome(appointment_id, doctor_id, outcome):
     try:
         with connection.cursor() as cursor:
             cursor.execute(
-                """SELECT appointment_id, doctor_id, start_at_ist, end_at_ist, status
+                """SELECT appointment_id, patient_id, doctor_id, start_at_ist, end_at_ist, status
                    FROM appointments
                    WHERE appointment_id = %s AND doctor_id = %s
                    FOR UPDATE""",
@@ -1188,6 +1188,20 @@ def mark_appointment_outcome(appointment_id, doctor_id, outcome):
                 raise ApiError(409, "Appointment status changed. Refresh and try again.")
 
         connection.commit()
+        # Publish only after the RDS status transition is committed. Notification
+        # delivery is asynchronous and cannot roll back the clinical outcome.
+        publish_event(
+            "AppointmentCompleted" if outcome == "COMPLETED" else "AppointmentNoShow",
+            {
+                "appointment_id": int(appointment_id),
+                "patient_id": int(row["patient_id"]) if row.get("patient_id") is not None else None,
+                "doctor_id": int(doctor_id),
+                "start_at_ist": row["start_at_ist"].isoformat() if hasattr(row["start_at_ist"], "isoformat") else str(row["start_at_ist"]),
+                "end_at_ist": row["end_at_ist"].isoformat() if hasattr(row["end_at_ist"], "isoformat") else str(row["end_at_ist"]),
+                "status": outcome,
+                "outcome_at_ist": now_ist.isoformat(timespec="seconds"),
+            },
+        )
         return {
             "appointment_id": appointment_id,
             "status": outcome,
