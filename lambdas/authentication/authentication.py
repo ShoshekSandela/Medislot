@@ -248,6 +248,31 @@ def decode_access_token(token):
     )
 
 
+_sns = None
+
+
+def _subscribe_to_notifications(role, email, ensure=False):
+    """Request the SNS email subscription so notifications can reach this user.
+
+    AWS emails a one-time "Confirm subscription" link. Failure here must never
+    fail registration; the notification Lambda retries the subscription later.
+    """
+    global _sns
+    topic_arn = os.environ.get("PATIENT_TOPIC_ARN" if role == "patient" else "DOCTOR_TOPIC_ARN", "")
+    if not topic_arn:
+        return
+    try:
+        from lambdas.common import sns_email
+        if _sns is None:
+            _sns = boto3.client("sns", region_name=REGION)
+        if ensure:
+            sns_email.ensure_subscription(_sns, topic_arn, email)
+        else:
+            sns_email.subscribe(_sns, topic_arn, email)
+    except Exception:
+        logger.warning("Could not request SNS email subscription role=%s", role, exc_info=True)
+
+
 def register(event, role=None):
     try:
         data = parse_body(event)
@@ -395,6 +420,7 @@ def register(event, role=None):
 
             conn.commit()
 
+        _subscribe_to_notifications(role, email)
         return response(201, {
             "message": f"{role.capitalize()} registration successful",
             "profileId": profile_id,
@@ -509,6 +535,11 @@ def login(event):
 
         # Use the numeric patient_id or doctor_id.
         profile_id = int(account["profile_id"])
+
+        # Existing users (registered before email notifications) get their
+        # one-time SNS "Confirm subscription" email at sign-in, before any
+        # notification is sent, instead of losing their first notification.
+        _subscribe_to_notifications(role, account.get("email") or email, ensure=True)
 
         # Generate access and refresh tokens.
         access_token, _, _ = new_access_token(profile_id, role)

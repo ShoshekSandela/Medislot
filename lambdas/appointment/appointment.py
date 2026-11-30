@@ -34,7 +34,18 @@ REGION = os.environ.get("AWS_REGION", "ap-southeast-2")
 IST = timezone(timedelta(hours=5, minutes=30))
 ENVIRONMENT = os.environ.get("ENVIRONMENT", "dev")
 MAX_RETRIES = int(os.environ.get("BOOKING_MAX_RETRIES", "5"))
-MAX_ACTIVE_APPOINTMENTS = int(os.environ.get("MAX_ACTIVE_APPOINTMENTS_PER_PATIENT", "5"))
+# Business rule: a patient may hold at most 3 ACTIVE appointments at a time.
+# Active = CONFIRMED (or legacy BOOKED) and not yet started. The environment
+# variable can only lower the limit, never raise it above 3.
+MAX_ACTIVE_APPOINTMENTS_LIMIT = 3
+MAX_ACTIVE_APPOINTMENTS = max(1, min(
+    MAX_ACTIVE_APPOINTMENTS_LIMIT,
+    int(os.environ.get("MAX_ACTIVE_APPOINTMENTS_PER_PATIENT", str(MAX_ACTIVE_APPOINTMENTS_LIMIT))),
+))
+ACTIVE_LIMIT_MESSAGE = (
+    f"You already have {MAX_ACTIVE_APPOINTMENTS} active appointments, which is the maximum allowed. "
+    "Please cancel an upcoming appointment, or wait until one is completed, before booking another."
+)
 MAX_UPCOMING_APPOINTMENTS_PER_DOCTOR = int(
     os.environ.get("MAX_UPCOMING_APPOINTMENTS_PER_DOCTOR", "3")
 )
@@ -673,17 +684,20 @@ def book_appointment(event, patient_id, request_id):
                 ):
                     raise ApiError(409, "The doctor, hospital or consultation type is not active")
 
+                # start_at_ist is IST wall-clock time while RDS NOW() is UTC,
+                # so compare against the current IST time computed here.
+                now_ist = datetime.now(IST).replace(tzinfo=None)
                 cursor.execute(
                     """SELECT COUNT(*) AS active_count
                        FROM appointments
                        WHERE patient_id = %s
                          AND status IN ('CONFIRMED', 'BOOKED')
-                         AND start_at_ist >= NOW()""",
-                    (patient_id,),
+                         AND start_at_ist >= %s""",
+                    (patient_id, now_ist),
                 )
                 active_count = int(cursor.fetchone()["active_count"])
                 if active_count >= MAX_ACTIVE_APPOINTMENTS:
-                    raise ApiError(409, "You have reached the maximum number of active appointments")
+                    raise ApiError(409, ACTIVE_LIMIT_MESSAGE)
 
                 cursor.execute(
                     """SELECT COUNT(*) AS doctor_active_count
@@ -691,8 +705,8 @@ def book_appointment(event, patient_id, request_id):
                        WHERE patient_id = %s
                          AND doctor_id = %s
                          AND status IN ('CONFIRMED', 'BOOKED')
-                         AND start_at_ist >= NOW()""",
-                    (patient_id, doctor_id),
+                         AND start_at_ist >= %s""",
+                    (patient_id, doctor_id, now_ist),
                 )
                 doctor_active_count = int(cursor.fetchone()["doctor_active_count"])
                 if doctor_active_count >= MAX_UPCOMING_APPOINTMENTS_PER_DOCTOR:

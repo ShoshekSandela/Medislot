@@ -29,6 +29,13 @@ logger.setLevel(logging.INFO)
 
 REGION = appt.REGION
 SLOTS_TABLE_NAME = os.environ.get("SLOTS_TABLE_NAME", "medislot-dev-slots")
+# Business rule: an appointment can be rescheduled at most twice. This is a
+# fixed product rule, not a tunable setting, so it is not read from SSM.
+MAX_RESCHEDULES_PER_APPOINTMENT = 2
+RESCHEDULE_LIMIT_MESSAGE = (
+    f"This appointment has already been rescheduled {MAX_RESCHEDULES_PER_APPOINTMENT} times, "
+    "which is the maximum allowed. Please cancel it and book a new appointment instead."
+)
 _store = None
 
 
@@ -73,9 +80,8 @@ def validate(state):
     cutoff_hours = get_setting("reschedule/cutoff-hours", 6)
     if row["start_at_ist"] - now < timedelta(hours=cutoff_hours):
         raise RescheduleRejected(409, f"Appointments within {cutoff_hours} hours cannot be rescheduled")
-    max_attempts = get_setting("reschedule/max-attempts", 2)
-    if int(row["reschedule_count"]) >= max_attempts:
-        raise RescheduleRejected(409, "This appointment has reached its reschedule limit")
+    if int(row["reschedule_count"] or 0) >= MAX_RESCHEDULES_PER_APPOINTMENT:
+        raise RescheduleRejected(409, RESCHEDULE_LIMIT_MESSAGE)
     if target_start <= now:
         raise RescheduleRejected(409, "The target slot is in the past")
 
@@ -145,15 +151,18 @@ def commit_appointment(record):
                     or str(row["slot_id"]) != record["original_slot_id"]
                     or int(row["reschedule_count"]) != record["reschedule_count"]):
                 raise RescheduleRejected(409, "The appointment changed during rescheduling")
+            if int(row["reschedule_count"]) >= MAX_RESCHEDULES_PER_APPOINTMENT:
+                raise RescheduleRejected(409, RESCHEDULE_LIMIT_MESSAGE)
             cursor.execute(
                 """UPDATE appointments
                    SET slot_id = %s, hospital_id = %s, start_at_ist = %s, end_at_ist = %s,
                        reschedule_count = reschedule_count + 1, updated_at = CURRENT_TIMESTAMP
-                   WHERE appointment_id = %s AND status = 'CONFIRMED' AND reschedule_count = %s""",
+                   WHERE appointment_id = %s AND status = 'CONFIRMED' AND reschedule_count = %s
+                     AND reschedule_count < %s""",
                 (
                     record["target_slot_id"], record["target_hospital_id"],
                     datetime.fromisoformat(record["target_start"]), datetime.fromisoformat(record["target_end"]),
-                    appointment_id, record["reschedule_count"],
+                    appointment_id, record["reschedule_count"], MAX_RESCHEDULES_PER_APPOINTMENT,
                 ),
             )
             if cursor.rowcount != 1:
@@ -296,6 +305,10 @@ def start_reschedule(event, patient_id, *, client=None, state_machine_arn=None):
     if str(appointment["status"]).upper() != "CONFIRMED":
         raise ApiError(409, "Only confirmed appointments can be rescheduled")
     current_reschedule_count = int(appointment.get("reschedule_count") or 0)
+    if current_reschedule_count >= MAX_RESCHEDULES_PER_APPOINTMENT:
+        # Reject synchronously so the patient sees the reason immediately
+        # instead of a "Reschedule started" message for a saga that will fail.
+        raise ApiError(409, RESCHEDULE_LIMIT_MESSAGE)
 
     client = client or get_sfn()
     digest = hashlib.sha256(

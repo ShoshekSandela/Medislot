@@ -35,6 +35,7 @@ def run(rows, now, *, dispatch_log=None, publish=None, now_epoch=None):
         sent += notify.dispatch(
             "ReminderDue",
             {"appointment_id": int(row["appointment_id"]), "patient_id": int(row["patient_id"]),
+             **({"doctor_id": int(row["doctor_id"])} if row.get("doctor_id") is not None else {}),
              "interval": interval, "start_at_ist": row["start_at_ist"].isoformat()},
             dispatch_log=dispatch_log, publish=publish, now_epoch=now_epoch,
         )
@@ -42,16 +43,20 @@ def run(rows, now, *, dispatch_log=None, publish=None, now_epoch=None):
 
 
 def lambda_handler(event, context):
+    # start_at_ist is IST wall-clock time but RDS NOW() is UTC, so the window is
+    # computed here in IST. Using NOW() delayed 24-hour reminders by 5.5 hours.
+    now = datetime.now(appt.IST).replace(tzinfo=None)
     connection = appt.connect_db()
     try:
         with connection.cursor() as cursor:
             cursor.execute(
-                """SELECT appointment_id, patient_id, start_at_ist FROM appointments
-                   WHERE status = 'CONFIRMED' AND start_at_ist > NOW()
-                     AND start_at_ist <= DATE_ADD(NOW(), INTERVAL 24 HOUR)"""
+                """SELECT appointment_id, patient_id, doctor_id, start_at_ist, end_at_ist
+                   FROM appointments
+                   WHERE status = 'CONFIRMED' AND start_at_ist > %s
+                     AND start_at_ist <= %s""",
+                (now, now + timedelta(hours=24)),
             )
             rows = cursor.fetchall()
     finally:
         connection.close()
-    now = datetime.now(appt.IST).replace(tzinfo=None)
     return {"reminders_sent": run(rows, now)}

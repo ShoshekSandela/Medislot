@@ -111,14 +111,15 @@ def test_patient_can_submit_slot_booking(client):
     assert "/patient/doctors/9?date=2026-11-25" in response.headers["Location"]
 
 
-def test_patient_dashboard_exposes_milestone6_waitlists(client):
+def test_patient_sidebar_shows_waitlist_without_milestone_heading(client):
     client.post("/patient/login", data={
         "email": "patient@example.com", "password": "StrongPassword123!"
     })
     response = client.get("/patient/dashboard")
     assert response.status_code == 200
-    assert b"MILESTONE 6" in response.data
-    assert b"Waitlists &amp; Offers" in response.data
+    assert b"MILESTONE" not in response.data
+    assert b"<span>Waitlist</span>" in response.data
+    assert b"Waitlists &amp; Offers" not in response.data
 
 
 def test_patient_waitlists_page_renders(client):
@@ -140,3 +141,97 @@ def test_patient_reschedule_page_shows_matching_slots(client):
     assert b"Reschedule appointment" in response.data
     assert b"target_slot_time" in response.data
     assert b"10:00 AM IST" in response.data
+
+
+def test_patient_reschedule_page_shows_limit_usage(client):
+    client.post("/patient/login", data={
+        "email": "patient@example.com", "password": "StrongPassword123!"
+    })
+    response = client.get("/patient/reschedule/123?date=2026-12-01")
+    assert b"Reschedules used:</strong> 0 of 2" in response.data
+    assert b"maximum of 2 times" in response.data
+
+
+def test_patient_cannot_open_reschedule_after_two_reschedules(client):
+    client.post("/patient/login", data={
+        "email": "patient@example.com", "password": "StrongPassword123!"
+    })
+    response = client.get("/patient/reschedule/124?date=2026-12-01")
+    assert response.status_code == 302
+    assert "/patient/booking-history" in response.headers["Location"]
+
+
+def test_booking_history_hides_reschedule_button_at_limit(client, monkeypatch):
+    import app.blueprints.patient as patient_bp
+    original_get = patient_bp.get
+
+    def fake_get(path, *args, **kwargs):
+        if path == "/patients/appointments":
+            base = {"doctor_id": 9, "doctor_first_name": "Test", "status": "CONFIRMED",
+                    "start_at_ist": "2099-12-01 10:00:00", "end_at_ist": "2099-12-01 11:00:00",
+                    "hospital_name": "Care", "city": "Hyderabad"}
+            return {"appointments": [
+                {**base, "appointment_id": 501, "reschedule_count": 2},
+                {**base, "appointment_id": 502, "reschedule_count": 1},
+            ]}
+        if path == "/appointments/refunds":
+            return {"refunds": []}
+        return original_get(path, *args, **kwargs)
+
+    monkeypatch.setattr(patient_bp, "get", fake_get)
+    client.post("/patient/login", data={
+        "email": "patient@example.com", "password": "StrongPassword123!"
+    })
+    response = client.get("/patient/booking-history")
+    assert response.status_code == 200
+    assert b"/patient/reschedule/501" not in response.data
+    assert b"Reschedule limit reached (2 of 2 used)" in response.data
+    assert b"/patient/reschedule/502" in response.data
+
+
+def test_waitlist_shows_specialisation_names_not_raw_data(client, monkeypatch):
+    import app.blueprints.patient as patient_bp
+    original_get = patient_bp.get
+
+    def fake_get(path, *args, **kwargs):
+        if path == "/patients/me/waitlists":
+            return {"waitlists": [{"doctorId": "2", "slotId": "2#4#3#2026-11-30T15:00:00+05:30",
+                                   "slotTime": "2026-11-30T15:00:00+05:30", "status": "WAITING", "position": 1}]}
+        if path == "/doctors/2":
+            return {"doctor_id": 2, "first_name": "shoshek", "last_name": "doc",
+                    "specialisations": [{"specialisation_id": 9, "specialisation_name": "Ophthalmology"}]}
+        return original_get(path, *args, **kwargs)
+
+    monkeypatch.setattr(patient_bp, "get", fake_get)
+    client.post("/patient/login", data={"email": "patient@example.com", "password": "StrongPassword123!"})
+    response = client.get("/patient/waitlists")
+    assert b"Ophthalmology" in response.data
+    assert b"specialisation_id" not in response.data
+
+
+def test_slot_booked_by_me_shows_booking_not_join_waitlist(client, monkeypatch):
+    import app.blueprints.patient as patient_bp
+    original_get = patient_bp.get
+    mine = "9#1#1#2026-12-01T10:00:00+05:30"
+
+    def fake_get(path, *args, **kwargs):
+        if path == "/doctors/9/slots":
+            return {"slots": [
+                {"slotId": mine, "slotTime": "2026-12-01T10:00:00+05:30", "consultationTypeId": 1,
+                 "consultationFee": "500.00", "freeSeats": 0, "capacity": 1, "status": "FULLY_BOOKED"},
+                {"slotId": "9#1#1#2026-12-01T11:00:00+05:30", "slotTime": "2026-12-01T11:00:00+05:30",
+                 "consultationTypeId": 1, "consultationFee": "500.00", "freeSeats": 0, "capacity": 1,
+                 "status": "FULLY_BOOKED"},
+            ]}
+        if path == "/patients/appointments":
+            return {"appointments": [{"appointment_id": 1, "slot_id": mine, "status": "CONFIRMED"}]}
+        if path == "/patients/me/waitlists":
+            return {"waitlists": []}
+        return original_get(path, *args, **kwargs)
+
+    monkeypatch.setattr(patient_bp, "get", fake_get)
+    client.post("/patient/login", data={"email": "patient@example.com", "password": "StrongPassword123!"})
+    html = client.get("/patient/doctors/9?date=2026-12-01").get_data(as_text=True)
+    assert "Your booking" in html and "You have booked this slot" in html
+    assert html.count("Join waitlist</button>") == 1, "only the slot booked by someone else offers the waitlist"
+    assert f'value="{mine}"' not in html.split("Join waitlist</button>")[0].rsplit("<form", 1)[-1]

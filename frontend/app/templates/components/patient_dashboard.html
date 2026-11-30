@@ -9,8 +9,7 @@
       <a href="#profile" data-patient-nav="profile" class="{{ 'active' if active_page == 'profile' else '' }}">◉ <span>My profile</span></a>
       <a href="#find-doctors" data-patient-nav="find-doctors" class="{{ 'active' if active_page in ['find-doctors', 'doctor-detail'] else '' }}">⌕ <span>Find doctors</span></a>
       <a href="{{ url_for('patient.booking_history') }}#booking-history" data-patient-nav="booking-history" class="{{ 'active' if active_page in ['booking-history', 'reschedule'] else '' }}">▤ <span>My Booking History</span></a>
-      <div class="nav-label patient-milestone-label">MILESTONE 6</div>
-      <a href="{{ url_for('patient.waitlists') }}#waitlists" data-patient-nav="waitlists" class="{{ 'active' if active_page == 'waitlists' else '' }}">◷ <span>Waitlists &amp; Offers</span></a>
+      <a href="{{ url_for('patient.waitlists') }}#waitlists" data-patient-nav="waitlists" class="{{ 'active' if active_page == 'waitlists' else '' }}">◷ <span>Waitlist</span></a>
     </nav>
     <div class="sidebar-bottom">
       <div class="secure-note">⌑ <span>Your account is private<br><small>Protected patient access</small></span></div>
@@ -160,7 +159,7 @@
                   <strong>{{ slot.display_time }}</strong>
                   <span>{{ slot.display_date }} · IST</span>
                 </div>
-<span class="status-pill {{ status_class }}">{{ status_label }}</span>
+{% if slot.booked_by_me %}<span class="status-pill good">Your booking</span>{% else %}<span class="status-pill {{ status_class }}">{{ status_label }}</span>{% endif %}
               </div>
               <div class="patient-slot-details">
                 <span><strong>Type:</strong> {{ slot.consultation_type_name }}</span>
@@ -168,7 +167,10 @@
                 <span><strong>Fee:</strong> ₹{{ slot.consultationFee }}</span>
                 <span><strong>Seats:</strong> {{ slot.freeSeats|default(0)|int }} available of {{ slot.capacity|default(1)|int }}</span>
               </div>
-{% if slot.canBook and slot.freeSeats|int > 0 and slot.slotId and slot.slotTime and slot_status in ['AVAILABLE', 'OPEN', 'PARTIALLY_BOOKED'] %}
+{% if slot.booked_by_me %}
+              <p class="muted">You have booked this slot. To join its waitlist instead, cancel your appointment first.</p>
+              <a class="btn secondary" href="{{ url_for('patient.booking_history') }}#booking-history">View my booking</a>
+              {% elif slot.canBook and slot.freeSeats|int > 0 and slot.slotId and slot.slotTime and slot_status in ['AVAILABLE', 'OPEN', 'PARTIALLY_BOOKED'] %}
               <form method="post" action="{{ url_for('patient.book_slot') }}" class="patient-book-slot-form" onsubmit="return confirm('Book this consultation slot?');">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <input type="hidden" name="doctor_id" value="{{ selected_doctor.doctor_id }}">
@@ -178,6 +180,9 @@
                 <input type="hidden" name="idempotency_key" value="{{ slot.idempotency_key }}">
                 <button class="btn primary" type="submit">Book this slot</button>
               </form>
+              {% elif slot.waitlisted_by_me %}
+              <p class="muted">You are on the waitlist for this slot. We will email you if a seat becomes available.</p>
+              <a class="btn secondary" href="{{ url_for('patient.waitlists') }}#waitlists">View my waitlist</a>
               {% elif slot_status in ['FULL', 'FULL_BOOKED', 'FULLY_BOOKED', 'BOOKED'] and slot.slotId and slot.slotTime %}
               <p class="muted">This slot is full. Join the waitlist to receive a 15-minute exclusive offer if a seat opens.</p>
               <form method="post" action="{{ url_for('patient.join_waitlist') }}" class="patient-book-slot-form">
@@ -234,7 +239,12 @@
                   <small class="cancellation-origin">{{ 'Cancelled by doctor' if (booking.cancellation_type|string|upper) == 'DOCTOR' or status == 'CANCELLED_BY_DOCTOR' else 'Cancelled by patient' if (booking.cancellation_type|string|upper) == 'PATIENT' or status == 'CANCELLED_BY_PATIENT' else 'Cancellation source unavailable' }}</small>
                 {% endif %}
                 {% if status in ['BOOKED', 'CONFIRMED'] and booking_date >= today %}
+                {% set reschedules_used = booking.reschedule_count|default(0)|int %}
+                {% if reschedules_used >= max_reschedules %}
+                <small class="cancellation-origin reschedule-limit-note">Reschedule limit reached ({{ max_reschedules }} of {{ max_reschedules }} used)</small>
+                {% else %}
                 <a class="btn secondary" href="{{ url_for('patient.reschedule_form', appointment_id=booking.appointment_id) }}">Reschedule</a>
+                {% endif %}
                 <form method="post" action="{{ url_for('patient.cancel_booking', appointment_id=booking.appointment_id) }}" onsubmit="return confirm('Cancel this appointment? The applicable refund will be calculated using the cancellation policy.');">
                   <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                   <button class="btn danger-ghost" type="submit">Cancel appointment</button>
@@ -256,7 +266,7 @@
 
       <section class="patient-page" id="waitlists" data-patient-page="waitlists" hidden>
         <section class="panel">
-          <div class="toolbar"><div><span class="eyebrow">MILESTONE 6</span><h2>Waitlists &amp; Hold Offers</h2><p class="muted">Track your place in a queue and accept an exclusive 15-minute seat offer when one becomes available.</p></div><a class="btn secondary" href="{{ url_for('patient.waitlists') }}#waitlists">↻ Refresh</a></div>
+          <div class="toolbar"><div><span class="eyebrow">WAITLIST</span><h2>Waitlists &amp; Hold Offers</h2><p class="muted">Track your place in a queue and accept an exclusive 15-minute seat offer when one becomes available.</p></div><a class="btn secondary" href="{{ url_for('patient.waitlists') }}#waitlists">↻ Refresh</a></div>
           {% if waitlists %}
           <div class="patient-waitlist-list">
             {% for entry in waitlists %}
@@ -294,12 +304,14 @@
 
       <section class="patient-page" id="reschedule" data-patient-page="reschedule" hidden>
         <section class="panel">
-          <div class="toolbar"><div><span class="eyebrow">MILESTONE 6 · RESCHEDULE SAGA</span><h2>Reschedule appointment</h2><p class="muted">Choose an available slot for the same doctor and consultation type. The platform moves your booking using a compensating Step Functions workflow.</p></div></div>
+          <div class="toolbar"><div><span class="eyebrow">APPOINTMENTS</span><h2>Reschedule appointment</h2><p class="muted">Choose an available slot for the same doctor and consultation type. Each appointment can be rescheduled a maximum of {{ max_reschedules }} times.</p></div></div>
           {% if reschedule_booking %}
           <div class="patient-reschedule-summary">
             <p><strong>Appointment:</strong> #{{ reschedule_booking.appointment_id }}</p>
             <p><strong>Current time:</strong> {{ reschedule_booking.start_at_ist }} IST</p>
             <p><strong>Doctor:</strong> Dr. {{ reschedule_booking.doctor_first_name or reschedule_booking.doctor_name or reschedule_booking.doctor_id }}</p>
+            {% set used = reschedule_booking.reschedule_count|default(0)|int %}
+            <p><strong>Reschedules used:</strong> {{ used }} of {{ max_reschedules }}{% if max_reschedules - used == 1 %} · this is your last reschedule for this appointment{% endif %}</p>
           </div>
           <form method="get" action="{{ url_for('patient.reschedule_form', appointment_id=reschedule_booking.appointment_id) }}" class="form-grid patient-reschedule-date">
             <label>New appointment date<input type="date" name="date" min="{{ today }}" value="{{ reschedule_date }}" required></label>
@@ -325,7 +337,7 @@
   </main>
 </div>
 <style>
-.patient-content{max-width:1400px;min-width:0}.patient-milestone-label{margin-top:16px}.patient-waitlist-list{display:grid;gap:14px}.patient-waitlist-card{margin:0;padding:18px}.patient-waitlist-info h3{margin:0 0 8px}.patient-waitlist-info p{margin:7px 0;color:var(--muted);font-size:13px}.patient-waitlist-info form{margin-top:12px}.patient-reschedule-summary{padding:14px;border:1px solid var(--border,var(--line));border-radius:12px;margin:14px 0}.patient-reschedule-summary p{margin:5px 0}.patient-reschedule-date,.patient-reschedule-submit{display:flex;align-items:end;gap:12px;margin:16px 0}.patient-reschedule-date label,.patient-reschedule-submit label{flex:1;display:grid;gap:6px}.patient-reschedule-date input,.patient-reschedule-submit select{min-height:42px;width:100%}.patient-page[hidden]{display:none!important}
+.patient-content{max-width:1400px;min-width:0}.patient-waitlist-list{display:grid;gap:14px}.patient-waitlist-card{margin:0;padding:18px}.patient-waitlist-info h3{margin:0 0 8px}.patient-waitlist-info p{margin:7px 0;color:var(--muted);font-size:13px}.patient-waitlist-info form{margin-top:12px}.patient-reschedule-summary{padding:14px;border:1px solid var(--border,var(--line));border-radius:12px;margin:14px 0}.patient-reschedule-summary p{margin:5px 0}.patient-reschedule-date,.patient-reschedule-submit{display:flex;align-items:end;gap:12px;margin:16px 0}.patient-reschedule-date label,.patient-reschedule-submit label{flex:1;display:grid;gap:6px}.patient-reschedule-date input,.patient-reschedule-submit select{min-height:42px;width:100%}.patient-page[hidden]{display:none!important}
  .patient-email-control{position:relative;display:flex;align-items:center}.patient-email-control input{width:100%;padding-right:42px;cursor:not-allowed}.patient-email-lock{position:absolute;right:13px;opacity:0;color:var(--muted);pointer-events:none;transition:opacity .15s ease}.patient-email-field:hover .patient-email-lock,.patient-email-field:focus-within .patient-email-lock{opacity:1}
 .patient-stat-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
 .patient-welcome-panel{margin-top:18px}.patient-quick-links{display:flex;gap:10px;flex-wrap:wrap;margin-top:18px}
@@ -350,7 +362,7 @@
 (function(){
   const pages=[...document.querySelectorAll('[data-patient-page]')];
   const links=[...document.querySelectorAll('[data-patient-nav]')];
-  const titles={overview:'Overview',profile:'My profile','find-doctors':'Find doctors','booking-history':'My Booking History','doctor-detail':'Doctor profile',waitlists:'Waitlists & Offers',reschedule:'Reschedule appointment'};
+  const titles={overview:'Overview',profile:'My profile','find-doctors':'Find doctors','booking-history':'My Booking History','doctor-detail':'Doctor profile',waitlists:'Waitlist',reschedule:'Reschedule appointment'};
   function showPage(name){
     if(!pages.some(p=>p.dataset.patientPage===name)) name='overview';
     pages.forEach(p=>{p.hidden=p.dataset.patientPage!==name;});

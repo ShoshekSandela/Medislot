@@ -467,6 +467,7 @@ jobs:
 
           # Copy Lambda source code
           cp -r lambdas "$PACKAGE_DIR/"
+          find "$PACKAGE_DIR" -name "__pycache__" -type d -prune -exec rm -rf {} +
 
           # Copy database schema
           if [ ! -f "database/schema.sql" ]; then

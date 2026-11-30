@@ -11,6 +11,68 @@ from ..auth import clear_session, login_session, patient_required
 
 bp = Blueprint("patient", __name__, url_prefix="/patient")
 
+# Business rules mirrored from the backend (the API remains the authority).
+MAX_RESCHEDULES_PER_APPOINTMENT = 2
+MAX_ACTIVE_APPOINTMENTS = 3
+
+
+@bp.context_processor
+def _booking_rules():
+    return {
+        "max_reschedules": MAX_RESCHEDULES_PER_APPOINTMENT,
+        "max_active_appointments": MAX_ACTIVE_APPOINTMENTS,
+    }
+
+
+def _specialisation_names(value):
+    """Return "Ophthalmology, Cardiology" from a string, list of names or list of dicts."""
+    if not value:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        value = [value]
+    names = []
+    for item in value if isinstance(value, (list, tuple)) else [value]:
+        if isinstance(item, dict):
+            name = item.get("specialisation_name") or item.get("name")
+        else:
+            name = item
+        if name and str(name) not in names:
+            names.append(str(name))
+    return ", ".join(names)
+
+
+def _my_slot_states():
+    """Slot ids the signed-in patient has booked or is waitlisted for."""
+    booked, waitlisted = set(), set()
+    try:
+        result = get("/patients/appointments")
+        rows = result.get("appointments", result) if isinstance(result, dict) else result
+        for row in rows if isinstance(rows, list) else []:
+            if isinstance(row, dict) and str(row.get("status") or "").upper() in {"CONFIRMED", "BOOKED"}:
+                if row.get("slot_id"):
+                    booked.add(str(row["slot_id"]))
+    except APIError:
+        pass
+    try:
+        result = get("/patients/me/waitlists")
+        rows = result.get("waitlists", []) if isinstance(result, dict) else []
+        for row in rows if isinstance(rows, list) else []:
+            if isinstance(row, dict) and str(row.get("status") or "").upper() in {"WAITING", "OFFERED"}:
+                if row.get("slotId"):
+                    waitlisted.add(str(row["slotId"]))
+    except APIError:
+        pass
+    return booked, waitlisted
+
+
+def _reschedule_count(booking):
+    try:
+        return int((booking or {}).get("reschedule_count") or 0)
+    except (TypeError, ValueError):
+        return 0
+
 
 def _today_ist():
     return datetime.now(ZoneInfo("Asia/Kolkata")).date()
@@ -180,6 +242,7 @@ def doctor_detail(doctor_id):
             for item in consultation_types
         }
         display_slots = []
+        my_booked_slots, my_waitlisted_slots = _my_slot_states()
         raw_slots = availability.get("slots", []) if isinstance(availability, dict) else []
         for slot in raw_slots:
             slot = dict(slot)
@@ -247,6 +310,8 @@ def doctor_detail(doctor_id):
                 slot["canBook"] = bool(slot["canBook"]) and has_booking_identity
 
             slot["idempotency_key"] = str(uuid.uuid4())
+            slot["booked_by_me"] = str(slot.get("slotId") or "") in my_booked_slots
+            slot["waitlisted_by_me"] = str(slot.get("slotId") or "") in my_waitlisted_slots
             display_slots.append(slot)
         try:
             directory = get("/doctors", params={"page": 1, "page_size": 100})
@@ -447,7 +512,9 @@ def waitlists():
             part for part in (doctor.get("first_name"), doctor.get("last_name")) if part
         )
         row["doctor_name"] = doctor_name or (f"Doctor #{doctor_id}" if doctor_id else "Doctor details unavailable")
-        row["specialisations_display"] = doctor.get("specialisations") or doctor.get("specialisation_name") or ""
+        row["specialisations_display"] = _specialisation_names(
+            doctor.get("specialisations") or doctor.get("specialisation_name")
+        )
         try:
             slot_dt = datetime.fromisoformat(str(row.get("slotTime", "")).replace("Z", "+00:00"))
             if slot_dt.tzinfo is None:
@@ -531,6 +598,13 @@ def reschedule_form(appointment_id):
     try:
         detail_result = get(f"/appointments/{appointment_id}")
         booking = detail_result.get("appointment", {}) if isinstance(detail_result, dict) else {}
+        if _reschedule_count(booking) >= MAX_RESCHEDULES_PER_APPOINTMENT:
+            flash(
+                f"This appointment has already been rescheduled {MAX_RESCHEDULES_PER_APPOINTMENT} times, "
+                "which is the maximum allowed. Please cancel it and book a new appointment instead.",
+                "error",
+            )
+            return redirect(url_for("patient.booking_history") + "#booking-history")
         doctor_id = int(booking.get("doctor_id") or booking.get("doctorId"))
         availability = get(
             f"/doctors/{doctor_id}/slots",

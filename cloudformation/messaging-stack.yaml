@@ -148,6 +148,9 @@ Resources:
           - AppointmentBooked
           - AppointmentRescheduled
           - AppointmentCancelled
+          - AppointmentCompleted
+          - AppointmentNoShow
+          - WaitlistJoined
           - WaitlistOfferIssued
           - WaitlistOfferExpired
           - ReminderDue

@@ -53,12 +53,14 @@ def env(monkeypatch):
         return True
 
     monkeypatch.setattr(appt, "publish_event", publish)
+    booked = set()  # (patient_id, slot_id) pairs that already hold a confirmed booking
+    monkeypatch.setattr(wl, "_has_active_booking", lambda p, s: (int(p), s) in booked)
     time_a = slot_time(3)
     store = MemorySlotStore([(key_for(time_a), slot_item(time_a, booked=1))])
     repo = repos.MemoryWaitlistRepo()
     wl.set_backends(store, repo)
     return {"store": store, "repo": repo, "events": events, "slot": time_a,
-            "slot_id": slot_id_for(time_a), "publish": publish}
+            "slot_id": slot_id_for(time_a), "publish": publish, "booked": booked}
 
 
 def free_the_seat(env):
@@ -341,3 +343,20 @@ def test_list_for_patient_includes_live_offer_acceptance_details(env):
     assert rows[0]["offer_id"] == offer["offerId"]
     assert rows[0]["expires_at"] == offer["expiresAt"]
 
+
+
+def test_patient_cannot_join_waitlist_for_slot_they_already_booked(env):
+    env["booked"].add((7, env["slot_id"]))
+    with pytest.raises(appt.ApiError) as error:
+        wl.join(7, env["slot_id"])
+    assert error.value.status_code == 409
+    assert "already booked this slot" in error.value.message
+    # Another patient can still join the same full slot.
+    wl.join(8, env["slot_id"])
+    assert len(env["repo"].waitlist_for_patient(8)) == 1
+
+
+def test_joining_waitlist_publishes_waitlist_joined_event(env):
+    wl.join(9, env["slot_id"])
+    names = [name for name, _ in env["events"]]
+    assert "WaitlistJoined" in names

@@ -2,6 +2,7 @@
 replay safety. The saga driver below mirrors statemachines/reschedule-saga.asl.json
 step by step."""
 
+import json
 from datetime import datetime, timedelta
 
 import pytest
@@ -55,9 +56,10 @@ class FakeCursor:
             if self.db.fail_commit:
                 self.db.fail_commit = False
                 raise RuntimeError("injected RDS failure during commit")
-            slot_id, hospital_id, start, end, appointment_id, expected_count = params
+            slot_id, hospital_id, start, end, appointment_id, expected_count, max_count = params
             row = self.db.rows[appointment_id]
-            if row["status"] == "CONFIRMED" and row["reschedule_count"] == expected_count:
+            if (row["status"] == "CONFIRMED" and row["reschedule_count"] == expected_count
+                    and row["reschedule_count"] < max_count):
                 row.update(slot_id=slot_id, hospital_id=hospital_id, start_at_ist=start,
                            end_at_ist=end, reschedule_count=expected_count + 1)
                 self.rowcount = 1
@@ -207,6 +209,34 @@ def test_reschedule_limit_is_enforced(world):
     world["db"].rows[1]["reschedule_count"] = 2
     with pytest.raises(rs.RescheduleRejected) as error:
         rs.validate({"patient_id": 7, "appointment_id": 1, "target_slot_time": iso(TARGET_START)})
+    assert error.value.status_code == 409
+
+
+def test_reschedule_limit_is_two_and_not_configurable(world, monkeypatch):
+    assert rs.MAX_RESCHEDULES_PER_APPOINTMENT == 2
+    # Even a higher SSM/env override must not allow a third reschedule.
+    monkeypatch.setenv("MEDISLOT_RESCHEDULE_MAX_ATTEMPTS", "10")
+    world["db"].rows[1]["reschedule_count"] = 2
+    with pytest.raises(rs.RescheduleRejected) as error:
+        rs.validate({"patient_id": 7, "appointment_id": 1, "target_slot_time": iso(TARGET_START)})
+    assert "maximum" in str(error.value)
+    # A second reschedule (count 1 -> 2) is still allowed.
+    world["db"].rows[1]["reschedule_count"] = 1
+    assert rs.validate({"patient_id": 7, "appointment_id": 1,
+                        "target_slot_time": iso(TARGET_START)})["reschedule_count"] == 1
+
+
+def test_reschedule_api_rejects_third_reschedule_synchronously(world):
+    world["db"].rows[1]["reschedule_count"] = 2
+
+    class NeverCalledSfn:
+        def start_execution(self, **kwargs):
+            raise AssertionError("saga must not start once the limit is reached")
+
+    event = {"httpMethod": "PATCH", "path": "/appointments/1",
+             "body": json.dumps({"target_slot_time": iso(TARGET_START)})}
+    with pytest.raises(appt.ApiError) as error:
+        rs.start_reschedule(event, 7, client=NeverCalledSfn(), state_machine_arn="arn:sfn")
     assert error.value.status_code == 409
 
 

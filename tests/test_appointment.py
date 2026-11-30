@@ -717,3 +717,108 @@ def test_outcome_rejects_unknown_values():
     with pytest.raises(appointment.ApiError) as exc:
         appointment.mark_appointment_outcome(73, 42, "CANCELLED")
     assert exc.value.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# Patient active-appointment limit (at most 3 ACTIVE appointments)
+# ---------------------------------------------------------------------------
+
+class ActiveLimitCursor:
+    def __init__(self, db):
+        self.db = db
+        self.result = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, params=()):
+        sql_norm = " ".join(sql.split())
+        self.db.statements.append((sql_norm, params))
+        if sql_norm.startswith("SELECT patient_id, account_status FROM patients"):
+            self.result = {"patient_id": 10, "account_status": "ACTIVE"}
+        elif sql_norm.startswith("SELECT d.profile_status"):
+            self.result = {"profile_status": "ACTIVE", "hospital_active": 1, "consultation_active": 1}
+        elif "AS active_count" in sql_norm:
+            self.result = {"active_count": self.db.active_count}
+        elif "AS doctor_active_count" in sql_norm:
+            self.result = {"doctor_active_count": 0}
+        else:
+            raise AssertionError("booking must stop at the active-appointment limit: " + sql_norm)
+
+    def fetchone(self):
+        return self.result
+
+
+class ActiveLimitDB:
+    def __init__(self, active_count):
+        self.active_count = active_count
+        self.statements = []
+        self.rollbacks = 0
+
+    def connect(self):
+        db = self
+
+        class Connection:
+            def cursor(self):
+                return ActiveLimitCursor(db)
+
+            def commit(self):
+                raise AssertionError("nothing may be committed when the limit is reached")
+
+            def rollback(self):
+                db.rollbacks += 1
+
+            def close(self):
+                pass
+
+        return Connection()
+
+
+def _book_event():
+    import json as _json
+    return {
+        "headers": {"Idempotency-Key": "limit-test"},
+        "body": _json.dumps({"doctor_id": 42, "slot_time": "2099-12-01T09:00:00+05:30"}),
+    }
+
+
+def test_active_appointment_limit_is_three():
+    assert appointment.MAX_ACTIVE_APPOINTMENTS == 3
+    assert appointment.MAX_ACTIVE_APPOINTMENTS_LIMIT == 3
+
+
+def test_fourth_active_appointment_is_rejected_and_seat_released(monkeypatch, quiet_aws):
+    db = ActiveLimitDB(active_count=3)
+    released = []
+    monkeypatch.setattr(appointment, "start_idempotency", lambda *a, **k: None)
+    monkeypatch.setattr(appointment, "remove_idempotency", lambda *a, **k: None)
+    slot = {"slotId": "42#7#3#2099-12-01T09:00:00+05:30", "endTime": "2099-12-01T10:00:00+05:30",
+            "hospitalId": "7", "consultationTypeId": "3"}
+    monkeypatch.setattr(appointment, "get_slot", lambda *a, **k: slot)
+    monkeypatch.setattr(appointment, "reserve_slot", lambda *a, **k: (slot, 0))
+    monkeypatch.setattr(appointment, "release_reserved_seat", lambda *a, **k: released.append(a))
+    monkeypatch.setattr(appointment, "connect_db", db.connect)
+
+    with pytest.raises(appointment.ApiError) as error:
+        appointment.book_appointment(_book_event(), 10, "req-1")
+    assert error.value.status_code == 409
+    assert "3 active appointments" in error.value.message
+    assert len(released) == 1, "the reserved DynamoDB seat must be given back"
+    # "Active" is compared with IST wall-clock time, not the UTC database clock.
+    active_sql, active_params = next(item for item in db.statements if "AS active_count" in item[0])
+    assert "NOW()" not in active_sql
+    assert isinstance(active_params[1], datetime)
+
+
+def test_env_override_cannot_raise_active_limit_above_three(monkeypatch):
+    import importlib
+    monkeypatch.setenv("MAX_ACTIVE_APPOINTMENTS_PER_PATIENT", "10")
+    reloaded = importlib.reload(appointment)
+    try:
+        assert reloaded.MAX_ACTIVE_APPOINTMENTS == 3
+    finally:
+        monkeypatch.delenv("MAX_ACTIVE_APPOINTMENTS_PER_PATIENT")
+        importlib.reload(appointment)

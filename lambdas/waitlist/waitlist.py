@@ -71,6 +71,21 @@ def _count(item, name):
     return int(item.get(name) or 0)
 
 
+def _has_active_booking(patient_id, slot_id):
+    connection = appt.connect_db()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """SELECT appointment_id FROM appointments
+                   WHERE patient_id = %s AND slot_id = %s AND status IN ('CONFIRMED', 'BOOKED')
+                   LIMIT 1""",
+                (int(patient_id), slot_id),
+            )
+            return cursor.fetchone() is not None
+    finally:
+        connection.close()
+
+
 def join(patient_id, slot_id, now=None):
     now = now or datetime.now(appt.IST).replace(tzinfo=None)
     key = parse_slot_id(slot_id)
@@ -80,6 +95,13 @@ def join(patient_id, slot_id, now=None):
     capacity = max(1, _count(slot, "capacity") or 1)
     if _count(slot, "bookedCount") + _count(slot, "heldCount") < capacity:
         raise appt.ApiError(409, "This slot still has free seats. Book it instead of joining the waitlist.")
+
+    if _has_active_booking(patient_id, slot_id):
+        raise appt.ApiError(
+            409,
+            "You have already booked this slot. The waitlist is only for patients without a booking; "
+            "cancel your appointment first if you want to join the waitlist instead.",
+        )
 
     repo = get_repo()
     existing = repo.waitlist_for_patient(patient_id)
@@ -102,6 +124,16 @@ def join(patient_id, slot_id, now=None):
     }
     if not repo.put_waitlist(item):
         raise appt.ApiError(409, "You are already on this waitlist")
+    try:
+        appt.publish_event("WaitlistJoined", {
+            "patient_id": int(patient_id),
+            "doctor_id": int(key["doctorId"]),
+            "slot_id": slot_id,
+            "slot_time": key["slotTime"],
+            "joined_at": joined_at,
+        })
+    except Exception:  # the waitlist entry is saved; a missed email must not fail the join
+        logger.warning("WaitlistJoined event could not be published slot_id=%s", slot_id, exc_info=True)
     return item
 
 
@@ -168,20 +200,28 @@ def _insert_appointment(offer, slot, offer_id):
             patient = cursor.fetchone()
             if not patient or str(patient.get("account_status", "ACTIVE")).upper() != "ACTIVE":
                 raise appt.ApiError(403, "An active patient account is required")
+            now_ist = datetime.now(appt.IST).replace(tzinfo=None)
             cursor.execute(
                 """SELECT COUNT(*) AS n FROM appointments WHERE patient_id = %s
-                   AND status IN ('CONFIRMED') AND start_at_ist >= NOW()""",
-                (patient_id,),
+                   AND status IN ('CONFIRMED', 'BOOKED') AND start_at_ist >= %s""",
+                (patient_id, now_ist),
             )
             if int(cursor.fetchone()["n"]) >= appt.MAX_ACTIVE_APPOINTMENTS:
-                raise appt.ApiError(409, "You have reached the maximum number of active appointments")
+                raise appt.ApiError(409, appt.ACTIVE_LIMIT_MESSAGE)
             cursor.execute(
                 """SELECT COUNT(*) AS n FROM appointments WHERE patient_id = %s AND doctor_id = %s
-                   AND status = 'CONFIRMED' AND start_at_ist >= NOW()""",
-                (patient_id, doctor_id),
+                   AND status IN ('CONFIRMED', 'BOOKED') AND start_at_ist >= %s""",
+                (patient_id, doctor_id, now_ist),
             )
             if int(cursor.fetchone()["n"]) >= appt.MAX_UPCOMING_APPOINTMENTS_PER_DOCTOR:
                 raise appt.ApiError(409, "You can have at most 3 upcoming appointments with the same doctor")
+            cursor.execute(
+                """SELECT appointment_id FROM appointments WHERE patient_id = %s AND slot_id = %s
+                   AND status IN ('CONFIRMED', 'BOOKED') LIMIT 1""",
+                (patient_id, offer["slotId"]),
+            )
+            if cursor.fetchone():
+                raise appt.ApiError(409, "You already have a booking for this slot")
             # RDS is the pricing source of truth, as in the booking path.
             cursor.execute(
                 """SELECT consultation_fee FROM consultation_types
