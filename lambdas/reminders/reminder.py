@@ -35,8 +35,7 @@ def run(rows, now, *, dispatch_log=None, publish=None, now_epoch=None):
         sent += notify.dispatch(
             "ReminderDue",
             {"appointment_id": int(row["appointment_id"]), "patient_id": int(row["patient_id"]),
-             "doctor_id": int(row["doctor_id"]), "interval": interval,
-             "start_at_ist": row["start_at_ist"].isoformat()},
+             "interval": interval, "start_at_ist": row["start_at_ist"].isoformat()},
             dispatch_log=dispatch_log, publish=publish, now_epoch=now_epoch,
         )
     return sent
@@ -47,7 +46,7 @@ def lambda_handler(event, context):
     try:
         with connection.cursor() as cursor:
             cursor.execute(
-                """SELECT appointment_id, patient_id, doctor_id, start_at_ist FROM appointments
+                """SELECT appointment_id, patient_id, start_at_ist FROM appointments
                    WHERE status = 'CONFIRMED' AND start_at_ist > NOW()
                      AND start_at_ist <= DATE_ADD(NOW(), INTERVAL 24 HOUR)"""
             )

@@ -82,9 +82,6 @@ Parameters:
     Type: String
   ReminderLambdaRoleArn:
     Type: String
-
-  EmailDeliveryLambdaRoleArn:
-    Type: String
   NoShowLambdaRoleArn:
     Type: String
   RescheduleStateMachineRoleArn:
@@ -805,27 +802,6 @@ Resources:
           DISPATCH_LOG_TABLE_NAME: !Ref DispatchLogTableName
           PATIENT_TOPIC_ARN: !Ref PatientTopicArn
           DOCTOR_TOPIC_ARN: !Ref DoctorTopicArn
-          EMAIL_DELIVERY_FUNCTION_NAME: !Sub medislot-${Environment}-email-delivery
-      Tags:
-        - Key: Project
-          Value: MediSlot
-
-  EmailDeliveryLambda:
-    Type: AWS::Lambda::Function
-    Properties:
-      FunctionName: !Sub medislot-${Environment}-email-delivery
-      Runtime: python3.12
-      Handler: lambdas.email_delivery.email_delivery.lambda_handler
-      Role: !Ref EmailDeliveryLambdaRoleArn
-      Code:
-        S3Bucket: !Ref LambdaCodeBucket
-        S3Key: !Ref LambdaCodeKey
-      MemorySize: 128
-      Timeout: 30
-      Environment:
-        Variables:
-          ENVIRONMENT: !Ref Environment
-          FROM_EMAIL_PARAMETER: !Sub /medislot/${Environment}/notifications/from-email
       Tags:
         - Key: Project
           Value: MediSlot
@@ -858,7 +834,6 @@ Resources:
           DISPATCH_LOG_TABLE_NAME: !Ref DispatchLogTableName
           PATIENT_TOPIC_ARN: !Ref PatientTopicArn
           DOCTOR_TOPIC_ARN: !Ref DoctorTopicArn
-          EMAIL_DELIVERY_FUNCTION_NAME: !Sub medislot-${Environment}-email-delivery
       Tags:
         - Key: Project
           Value: MediSlot

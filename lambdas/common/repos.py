@@ -187,10 +187,9 @@ class DynamoDispatchLog:
             self.table.update_item(
                 Key={"dispatchId": dispatch_id},
                 UpdateExpression="SET #s = :pending, claimedAt = :now",
-                ConditionExpression="#s = :failed OR (#s = :pending AND claimedAt <= :stale)",
+                ConditionExpression="#s = :pending AND claimedAt <= :stale",
                 ExpressionAttributeNames={"#s": "status"},
-                ExpressionAttributeValues={":pending": "PENDING", ":failed": "FAILED",
-                                           ":now": now_epoch,
+                ExpressionAttributeValues={":pending": "PENDING", ":now": now_epoch,
                                            ":stale": now_epoch - self.STALE_AFTER_SECONDS},
             )
             return True
@@ -207,13 +206,18 @@ class DynamoDispatchLog:
             ExpressionAttributeValues={":sent": "SENT"},
         )
 
-    def mark_failed(self, dispatch_id):
-        self.table.update_item(
-            Key={"dispatchId": dispatch_id},
-            UpdateExpression="SET #s = :failed",
-            ExpressionAttributeNames={"#s": "status"},
-            ExpressionAttributeValues={":failed": "FAILED"},
-        )
+    def release_claim(self, dispatch_id):
+        """Remove a failed PENDING claim so the SQS retry can attempt delivery."""
+        try:
+            self.table.delete_item(
+                Key={"dispatchId": dispatch_id},
+                ConditionExpression="#s = :pending",
+                ExpressionAttributeNames={"#s": "status"},
+                ExpressionAttributeValues={":pending": "PENDING"},
+            )
+        except ClientError as error:
+            if not _is_conditional_failure(error):
+                raise
 
 
 class MemoryDispatchLog:
@@ -227,11 +231,7 @@ class MemoryDispatchLog:
             if row is None:
                 self.rows[dispatch_id] = {"status": "PENDING", "claimedAt": now_epoch}
                 return True
-            if row["status"] == "FAILED" or (
-                row["status"] == "PENDING"
-                and row["claimedAt"] <= now_epoch - DynamoDispatchLog.STALE_AFTER_SECONDS
-            ):
-                row["status"] = "PENDING"
+            if row["status"] == "PENDING" and row["claimedAt"] <= now_epoch - DynamoDispatchLog.STALE_AFTER_SECONDS:
                 row["claimedAt"] = now_epoch
                 return True
             return False
@@ -240,9 +240,11 @@ class MemoryDispatchLog:
         with self.lock:
             self.rows[dispatch_id]["status"] = "SENT"
 
-    def mark_failed(self, dispatch_id):
+    def release_claim(self, dispatch_id):
         with self.lock:
-            self.rows[dispatch_id]["status"] = "FAILED"
+            row = self.rows.get(dispatch_id)
+            if row and row.get("status") == "PENDING":
+                self.rows.pop(dispatch_id, None)
 
 
 def now_epoch():

@@ -1,15 +1,17 @@
 """Notification dispatcher.
 
 Input: SQS batch whose bodies are EventBridge event envelopes. Each event is
-mapped to recipients (the table in the brief), then each recipient gets one SNS publish and one email invocation guarded by a
-DispatchLog claim. The dispatch id is
-<reference>#<EVENT>#<interval>#<role>, so duplicates and redeliveries are skipped.
+mapped to recipients; each recipient receives the existing SNS notification and
+an email through Amazon SES. DispatchLog protects against duplicate delivery.
 """
 
 import json
 import logging
 import os
+import smtplib
+import ssl
 import time
+from email.message import EmailMessage
 
 import boto3
 
@@ -23,12 +25,17 @@ REGION = appt.REGION
 DISPATCH_TABLE_NAME = os.environ.get("DISPATCH_LOG_TABLE_NAME", "medislot-dev-dispatch-log")
 PATIENT_TOPIC_ARN = os.environ.get("PATIENT_TOPIC_ARN", "")
 DOCTOR_TOPIC_ARN = os.environ.get("DOCTOR_TOPIC_ARN", "")
-EMAIL_DELIVERY_FUNCTION_NAME = os.environ.get("EMAIL_DELIVERY_FUNCTION_NAME", "")
+EMAIL_FROM_PARAMETER = os.environ.get("EMAIL_FROM_PARAMETER", f"/medislot/{os.environ.get('ENVIRONMENT', 'dev')}/notifications/from-email")
+SMTP_CREDENTIALS_PARAMETER = os.environ.get("SMTP_CREDENTIALS_PARAMETER", f"/medislot/{os.environ.get('ENVIRONMENT', 'dev')}/notifications/ses-smtp")
+SMTP_HOST = f"email-smtp.{REGION}.amazonaws.com"
+SMTP_PORT = 587
 DISPATCH_TTL_SECONDS = 7 * 24 * 60 * 60
 
 _log = None
 _sns = None
-_lambda = None
+_ssm = None
+_email_from = None
+_smtp_credentials = None
 
 
 def roles_for(detail_type, detail):
@@ -63,7 +70,7 @@ def _topic_for(role):
 def dispatch(detail_type, detail, *, dispatch_log=None, publish=None, now_epoch=None):
     """Send each recipient's notification once. Returns the number actually sent."""
     dispatch_log = dispatch_log or get_log()
-    publish = publish or _deliver_notification
+    publish = publish or _sns_publish
     now_epoch = now_epoch or int(time.time())
     sent = 0
     for role in roles_for(detail_type, detail):
@@ -76,85 +83,21 @@ def dispatch(detail_type, detail, *, dispatch_log=None, publish=None, now_epoch=
             dispatch_log.mark_sent(dispatch_id)
             sent += 1
         except Exception:
-            # Release the claim immediately so SQS retries can recover without
-            # waiting for the stale-claim timeout.
-            mark_failed = getattr(dispatch_log, "mark_failed", None)
-            if mark_failed:
-                mark_failed(dispatch_id)
+            # Release the pending claim immediately so SQS retry can retry delivery.
+            release = getattr(dispatch_log, "release_claim", None)
+            if release:
+                release(dispatch_id)
             raise
     if sent:
         appt.emit_metric("NotificationsDispatched", sent)
     return sent
 
 
-
-def _deliver_notification(topic_arn, message, event_type):
-    """Keep the existing SNS event publication and additionally deliver email."""
-    _sns_publish(topic_arn, message, event_type)
-    _send_email(message)
-
-
-def _recipient_profile(role, detail):
-    """Resolve the recipient's current email address from the RDS system of record."""
-    key = "patient_id" if role == "patient" else "doctor_id"
-    recipient_id = detail.get(key)
-    if recipient_id is None:
-        raise ValueError(f"Notification event is missing {key}")
-    table = "patients" if role == "patient" else "doctors"
-    id_column = "patient_id" if role == "patient" else "doctor_id"
-    connection = appt.connect_db()
-    try:
-        with connection.cursor() as cursor:
-            cursor.execute(
-                f"SELECT email, first_name, last_name FROM {table} WHERE {id_column} = %s LIMIT 1",
-                (int(recipient_id),),
-            )
-            row = cursor.fetchone()
-            if not row or not row.get("email"):
-                raise ValueError(f"No email address found for {role} id={recipient_id}")
-            return {
-                "email": row["email"],
-                "name": " ".join(part for part in (row.get("first_name"), row.get("last_name")) if part),
-            }
-    finally:
-        connection.close()
-
-
-def _send_email(message):
-    """Invoke the isolated, non-VPC SES sender so private DB Lambdas need no NAT."""
-    global _lambda
-    if not EMAIL_DELIVERY_FUNCTION_NAME:
-        # Local unit tests and older stacks retain the original SNS-only behavior.
-        logger.info("Email delivery Lambda is not configured; SNS notification was published")
-        return
-    detail = message.get("detail") or {}
-    role = message.get("role")
-    if role not in {"patient", "doctor"}:
-        raise ValueError("Notification role must be patient or doctor")
-    recipient = _recipient_profile(role, detail)
-    if _lambda is None:
-        _lambda = boto3.client("lambda", region_name=REGION)
-    payload = {
-        "recipient": recipient,
-        "event_type": message.get("event"),
-        "role": role,
-        "detail": detail,
-    }
-    result = _lambda.invoke(
-        FunctionName=EMAIL_DELIVERY_FUNCTION_NAME,
-        InvocationType="RequestResponse",
-        Payload=json.dumps(payload, default=str).encode("utf-8"),
-    )
-    if result.get("FunctionError"):
-        body = result.get("Payload").read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Email delivery Lambda failed: {body}")
-    response_body = json.loads(result.get("Payload").read() or b"{}")
-    if response_body.get("statusCode", 500) >= 400:
-        raise RuntimeError(f"Email delivery rejected: {response_body}")
-
-
 def _sns_publish(topic_arn, message, event_type):
+    """Preserve SNS fan-out and send the same notification to the recipient by SES."""
     global _sns
+    if not topic_arn:
+        raise RuntimeError("SNS topic ARN is not configured for notification delivery")
     if _sns is None:
         _sns = boto3.client("sns", region_name=REGION)
     _sns.publish(
@@ -163,6 +106,122 @@ def _sns_publish(topic_arn, message, event_type):
         Subject=event_type[:99],
         MessageAttributes={"eventType": {"DataType": "String", "StringValue": event_type}},
     )
+    _send_email(message["role"], event_type, message.get("detail") or {})
+
+
+def _sender_address():
+    global _email_from, _ssm
+    if _email_from:
+        return _email_from
+    if _ssm is None:
+        _ssm = boto3.client("ssm", region_name=REGION)
+    response = _ssm.get_parameter(Name=EMAIL_FROM_PARAMETER, WithDecryption=True)
+    _email_from = response["Parameter"]["Value"].strip()
+    if not _email_from or "@" not in _email_from:
+        raise RuntimeError("The SES sender email SSM parameter is empty or invalid")
+    return _email_from
+
+
+def _recipient_email(role, detail):
+    """Resolve the actual recipient email from the MediSlot RDS profile tables."""
+    key = "patient_id" if role == "patient" else "doctor_id"
+    recipient_id = detail.get(key)
+    if recipient_id is None and detail.get("appointment_id") is not None:
+        parties = appt_parties(detail["appointment_id"])
+        recipient_id = parties.get(key)
+    if recipient_id is None:
+        raise RuntimeError(f"Cannot resolve {role} id for notification")
+
+    connection = appt.connect_db()
+    try:
+        with connection.cursor() as cursor:
+            table = "patients" if role == "patient" else "doctors"
+            id_column = "patient_id" if role == "patient" else "doctor_id"
+            cursor.execute(
+                f"SELECT email, first_name, last_name FROM {table} WHERE {id_column} = %s",
+                (int(recipient_id),),
+            )
+            row = cursor.fetchone()
+            if not row or not row.get("email"):
+                raise RuntimeError(f"No email address found for {role} id={recipient_id}")
+            return row
+    finally:
+        connection.close()
+
+
+def _email_content(role, event_type, detail, recipient):
+    labels = {
+        "AppointmentBooked": "Appointment confirmed",
+        "AppointmentRescheduled": "Appointment rescheduled",
+        "AppointmentCancelled": "Appointment cancelled",
+        "WaitlistOfferIssued": "A waitlist slot is available",
+        "WaitlistOfferExpired": "Your waitlist offer has expired",
+        "ReminderDue": "Appointment reminder",
+    }
+    title = labels.get(event_type, event_type.replace("_", " ").title())
+    appointment_id = detail.get("appointment_id")
+    offer_id = detail.get("offer_id")
+    start = detail.get("start_at_ist") or detail.get("slot_time") or "Not available"
+    end = detail.get("end_at_ist")
+    status = detail.get("status") or detail.get("interval")
+    greeting = recipient.get("first_name") or ("Patient" if role == "patient" else "Doctor")
+    lines = [f"Hello {greeting},", "", title, ""]
+    if appointment_id is not None:
+        lines.append(f"Appointment reference: {appointment_id}")
+    if offer_id is not None:
+        lines.append(f"Waitlist offer reference: {offer_id}")
+    lines.append(f"Date and time (IST): {start}")
+    if end:
+        lines.append(f"End time (IST): {end}")
+    if status:
+        lines.append(f"Status / reminder: {status}")
+    lines.extend(["", "Please sign in to MediSlot to view the latest appointment details.", "", "MediSlot"])
+    body = "\n".join(lines)
+    safe_body = (body.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                 .replace('"', "&quot;").replace("'", "&#39;").replace("\n", "<br>"))
+    return title, body, f"<html><body>{safe_body}</body></html>"
+
+
+def _smtp_authentication():
+    """Load SES SMTP credentials from an encrypted SSM SecureString parameter."""
+    global _smtp_credentials, _ssm
+    if _smtp_credentials:
+        return _smtp_credentials
+    if _ssm is None:
+        _ssm = boto3.client("ssm", region_name=REGION)
+    response = _ssm.get_parameter(Name=SMTP_CREDENTIALS_PARAMETER, WithDecryption=True)
+    try:
+        credentials = json.loads(response["Parameter"]["Value"])
+        username = credentials["username"].strip()
+        password = credentials["password"].strip()
+    except (KeyError, TypeError, json.JSONDecodeError) as error:
+        raise RuntimeError("SES SMTP SSM parameter must contain JSON username and password") from error
+    if not username or not password:
+        raise RuntimeError("SES SMTP username/password are empty")
+    _smtp_credentials = (username, password)
+    return _smtp_credentials
+
+
+def _send_email(role, event_type, detail):
+    recipient = _recipient_email(role, detail)
+    subject, text_body, html_body = _email_content(role, event_type, detail, recipient)
+    message = EmailMessage()
+    message["Subject"] = f"MediSlot: {subject}"
+    message["From"] = _sender_address()
+    message["To"] = recipient["email"]
+    message.set_content(text_body)
+    message.add_alternative(html_body, subtype="html")
+    username, password = _smtp_authentication()
+    tls_context = ssl.create_default_context()
+    with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15) as smtp:
+        smtp.ehlo()
+        smtp.starttls(context=tls_context)
+        smtp.ehlo()
+        smtp.login(username, password)
+        smtp.send_message(message)
+    logger.info("Email accepted by SES SMTP role=%s event=%s recipient=%s",
+                role, event_type, recipient["email"])
+
 
 
 def get_log():

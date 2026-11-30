@@ -332,7 +332,6 @@ jobs:
       hold_offers_lambda_role_arn: ${{ steps.outputs.outputs.hold_offers_lambda_role_arn }}
       notification_lambda_role_arn: ${{ steps.outputs.outputs.notification_lambda_role_arn }}
       reminder_lambda_role_arn: ${{ steps.outputs.outputs.reminder_lambda_role_arn }}
-      email_delivery_lambda_role_arn: ${{ steps.outputs.outputs.email_delivery_lambda_role_arn }}
       no_show_lambda_role_arn: ${{ steps.outputs.outputs.no_show_lambda_role_arn }}
       reschedule_state_machine_role_arn: ${{ steps.outputs.outputs.reschedule_state_machine_role_arn }}
       scheduler_role_arn: ${{ steps.outputs.outputs.scheduler_role_arn }}
@@ -395,7 +394,6 @@ jobs:
           echo "hold_offers_lambda_role_arn=$(output HoldOffersLambdaRoleArn)" >> "$GITHUB_OUTPUT"
           echo "notification_lambda_role_arn=$(output NotificationLambdaRoleArn)" >> "$GITHUB_OUTPUT"
           echo "reminder_lambda_role_arn=$(output ReminderLambdaRoleArn)" >> "$GITHUB_OUTPUT"
-          echo "email_delivery_lambda_role_arn=$(output EmailDeliveryLambdaRoleArn)" >> "$GITHUB_OUTPUT"
           echo "no_show_lambda_role_arn=$(output NoShowLambdaRoleArn)" >> "$GITHUB_OUTPUT"
           echo "reschedule_state_machine_role_arn=$(output RescheduleStateMachineRoleArn)" >> "$GITHUB_OUTPUT"
           echo "scheduler_role_arn=$(output SchedulerRoleArn)" >> "$GITHUB_OUTPUT"
@@ -567,7 +565,6 @@ jobs:
               HoldOffersLambdaRoleArn="${{ needs.deploy-iam.outputs.hold_offers_lambda_role_arn }}" \
               NotificationLambdaRoleArn="${{ needs.deploy-iam.outputs.notification_lambda_role_arn }}" \
               ReminderLambdaRoleArn="${{ needs.deploy-iam.outputs.reminder_lambda_role_arn }}" \
-              EmailDeliveryLambdaRoleArn="${{ needs.deploy-iam.outputs.email_delivery_lambda_role_arn }}" \
               NoShowLambdaRoleArn="${{ needs.deploy-iam.outputs.no_show_lambda_role_arn }}" \
               RescheduleStateMachineRoleArn="${{ needs.deploy-iam.outputs.reschedule_state_machine_role_arn }}" \
               SchedulerRoleArn="${{ needs.deploy-iam.outputs.scheduler_role_arn }}" \

@@ -13,7 +13,7 @@ Parameters:
 Resources:
 
   # =========================================================
-  # SNS - notification delivery boundary (email/SMS are out of scope)
+  # SNS notification fan-out; Notification Lambda additionally delivers email through SES
   # =========================================================
 
   PatientNotificationsTopic:
@@ -150,6 +150,7 @@ Resources:
           - AppointmentCancelled
           - WaitlistOfferIssued
           - WaitlistOfferExpired
+          - ReminderDue
       State: ENABLED
       Targets:
         - Id: notification-queue

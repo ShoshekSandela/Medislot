@@ -75,11 +75,7 @@ def test_failed_record_is_returned_for_retry(sent, monkeypatch):
         {"detail-type": "WaitlistOfferIssued", "detail": {"offer_id": "o1", "patient_id": "7"}})}]}
     result = notify.lambda_handler(records, None)
     assert result["batchItemFailures"] == [{"itemIdentifier": "bad"}]
-
-
-
-def test_reminder_notifies_patient_and_doctor():
-    assert notify.roles_for("ReminderDue", {"appointment_id": 5}) == ["patient", "doctor"]
+    assert log.rows == {}, "failed PENDING claims must be released for immediate SQS retry"
 
 
 def test_reminder_windows():
@@ -94,12 +90,12 @@ def test_reminder_dispatcher_run_twice_sends_once(sent):
     log = repos.MemoryDispatchLog()
     start = datetime(2026, 12, 1, 9, 0)
     now = start - timedelta(hours=1)
-    rows = [{"appointment_id": 5, "patient_id": 7, "doctor_id": 42, "start_at_ist": start}]
+    rows = [{"appointment_id": 5, "patient_id": 7, "start_at_ist": start}]
     first = reminder.run(rows, now, dispatch_log=log, publish=lambda t, m, e: sent.append((t, e, m)),
                          now_epoch=10)
     second = reminder.run(rows, now, dispatch_log=log, publish=lambda t, m, e: sent.append((t, e, m)),
                           now_epoch=11)
-    assert first == 2 and second == 0
+    assert first == 2 and second == 0  # patient and doctor receive each reminder
     assert len(sent) == 2
 
 
@@ -164,46 +160,5 @@ def test_no_show_sweeper_marks_stale_appointments_and_is_idempotent(monkeypatch)
     assert rows[2]["status"] == "COMPLETED"
 
 
-class FakeEmailLambda:
-    def __init__(self):
-        self.calls = []
-
-    def invoke(self, **kwargs):
-        import io
-        self.calls.append(kwargs)
-        return {"Payload": io.BytesIO(b'{"statusCode": 200, "message_id": "mail-1"}')}
-
-
-def test_dispatch_invokes_email_delivery_lambda(monkeypatch):
-    fake_lambda = FakeEmailLambda()
-    monkeypatch.setattr(notify, "EMAIL_DELIVERY_FUNCTION_NAME", "medislot-dev-email-delivery")
-    monkeypatch.setattr(notify, "_lambda", fake_lambda)
-    monkeypatch.setattr(notify, "_recipient_profile", lambda role, detail: {
-        "email": f"{role}@example.com", "name": role.title()
-    })
-    monkeypatch.setattr(notify, "_sns_publish", lambda *args: None)
-    notify._deliver_notification("arn:patient", {
-        "event": "AppointmentBooked", "role": "patient",
-        "detail": {"appointment_id": 15, "patient_id": 7}
-    }, "AppointmentBooked")
-    assert len(fake_lambda.calls) == 1
-    assert fake_lambda.calls[0]["FunctionName"] == "medislot-dev-email-delivery"
-
-
-def test_failed_delivery_can_be_retried_immediately(sent):
-    log = repos.MemoryDispatchLog()
-    detail = {"appointment_id": 222, "patient_id": 7, "doctor_id": 42}
-    calls = {"count": 0}
-
-    def flaky_publish(topic, message, event_type):
-        calls["count"] += 1
-        if calls["count"] == 1:
-            raise RuntimeError("temporary SES failure")
-        sent.append((topic, event_type, message))
-
-    with pytest.raises(RuntimeError):
-        notify.dispatch("AppointmentBooked", detail, dispatch_log=log,
-                        publish=flaky_publish, now_epoch=100)
-    assert notify.dispatch("AppointmentBooked", detail, dispatch_log=log,
-                           publish=flaky_publish, now_epoch=101) == 2
-    assert len(sent) == 2
+def test_reminders_notify_patient_and_doctor():
+    assert notify.roles_for("ReminderDue", {"appointment_id": 1}) == ["patient", "doctor"]
