@@ -589,7 +589,7 @@ def submit_reschedule(appointment_id):
     try:
         result = patch(f"/appointments/{appointment_id}", {"target_slot_time": target_slot_time})
         flash(
-            "Your reschedule request has started. Refresh booking history shortly to confirm the new appointment time.",
+            "Reschedule request accepted. Booking history will show Rescheduled after the appointment update completes.",
             "success",
         )
     except APIError as exc:

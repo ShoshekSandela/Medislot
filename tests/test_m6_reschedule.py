@@ -305,3 +305,18 @@ def test_appointment_lambda_delegates_patch_to_reschedule(monkeypatch):
     result = module.lambda_handler(event, context)
     assert result["statusCode"] == 202
     assert len(sfn.existing) == 1
+
+def test_booking_history_exposes_reschedule_count_and_patient_ui_displays_it():
+    """History needs the persisted saga counter to label successfully moved bookings."""
+    import pathlib
+
+    project_root = pathlib.Path(__file__).resolve().parents[1]
+    appointment_source = (project_root / "lambdas/appointment/appointment.py").read_text()
+    patient_template = (
+        project_root / "frontend/app/templates/components/patient_dashboard.html"
+    ).read_text()
+
+    assert "a.reschedule_count, a.created_at" in appointment_source
+    assert "booking.reschedule_count|default(0)|int > 0" in patient_template
+    assert "Rescheduled</span>" in patient_template
+

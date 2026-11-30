@@ -264,6 +264,7 @@ Resources:
           PROFILE_PHOTOS_BUCKET: !Ref ProfilePhotosBucketName
           WAITLIST_TABLE_NAME: !Ref WaitlistTableName
           HOLD_OFFERS_TABLE_NAME: !Ref HoldOffersTableName
+          MEDISLOT_WAITLIST_MAX_ACTIVE: '5'
       Tags:
         - Key: Project
           Value: MediSlot
@@ -740,6 +741,7 @@ Resources:
           SLOTS_TABLE_NAME: !Ref SlotsTableName
           WAITLIST_TABLE_NAME: !Ref WaitlistTableName
           HOLD_OFFERS_TABLE_NAME: !Ref HoldOffersTableName
+          MEDISLOT_WAITLIST_MAX_ACTIVE: '5'
       Tags:
         - Key: Project
           Value: MediSlot
@@ -772,6 +774,7 @@ Resources:
           SLOTS_TABLE_NAME: !Ref SlotsTableName
           WAITLIST_TABLE_NAME: !Ref WaitlistTableName
           HOLD_OFFERS_TABLE_NAME: !Ref HoldOffersTableName
+          MEDISLOT_WAITLIST_HOLD_SECONDS: '900'
       Tags:
         - Key: Project
           Value: MediSlot

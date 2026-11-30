@@ -1216,7 +1216,7 @@ def list_appointments(caller_id, role):
                            a.hospital_id, a.consultation_type_id, a.slot_id,
                            a.start_at_ist, a.end_at_ist, a.status, a.outcome_at_ist,
                            COALESCE(NULLIF(a.consultation_fee, 0), ct.consultation_fee) AS consultation_fee,
-                           a.created_at,
+                           a.reschedule_count, a.created_at,
                            (SELECT r.cancellation_type FROM refund_ledger r
                             WHERE r.appointment_id = a.appointment_id
                             ORDER BY r.refund_id DESC LIMIT 1) AS cancellation_type,

@@ -3,7 +3,10 @@
 finally from the documented default. Nothing business-related is hardcoded at
 the call sites."""
 
+import logging
 import os
+
+logger = logging.getLogger(__name__)
 
 _cache = {}
 
@@ -21,7 +24,20 @@ def get_setting(name, default, cast=int):
             import boto3
             environment = os.environ.get("ENVIRONMENT", "dev")
             client = boto3.client("ssm", region_name=os.environ.get("AWS_REGION", "ap-southeast-2"))
-            value = client.get_parameter(Name=f"/medislot/{environment}/{name}")["Parameter"]["Value"]
-            _cache[name] = cast(value)
+            parameter_name = f"/medislot/{environment}/{name}"
+            try:
+                value = client.get_parameter(Name=parameter_name)["Parameter"]["Value"]
+                _cache[name] = cast(value)
+            except client.exceptions.ParameterNotFound:
+                # Optional business thresholds must not turn a user request into
+                # a Lambda 500 when a parameter has not yet been provisioned.
+                # Keep the documented default and emit a warning so deployment
+                # configuration gaps remain visible in CloudWatch.
+                logger.warning(
+                    "SSM setting %s is missing; using documented default %s",
+                    parameter_name,
+                    default,
+                )
+                _cache[name] = default
         return _cache[name]
     return default
