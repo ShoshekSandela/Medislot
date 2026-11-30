@@ -40,18 +40,18 @@ _smtp_credentials = None
 
 
 def roles_for(detail_type, detail):
-    """Recipients from the Frozen Rule Set notification table."""
-    if detail_type in {"AppointmentBooked", "AppointmentRescheduled"}:
+    """Return both appointment parties for every supported notification event."""
+    if detail_type in {
+        "AppointmentBooked",
+        "AppointmentRescheduled",
+        "AppointmentCancelled",
+        "AppointmentCompleted",
+        "AppointmentNoShow",
+        "WaitlistOfferIssued",
+        "WaitlistOfferExpired",
+        "ReminderDue",
+    }:
         return ["patient", "doctor"]
-    if detail_type == "AppointmentCancelled":
-        if str(detail.get("status", "")).upper() == "CANCELLED_BY_DOCTOR":
-            return ["patient"]
-        return ["patient", "doctor"]
-    if detail_type in {"WaitlistOfferIssued", "WaitlistOfferExpired"}:
-        return ["patient"]
-    if detail_type == "ReminderDue":
-        # Frozen Rule Set: reminders are sent to the patient only.
-        return ["patient"]
     return []
 
 
@@ -75,21 +75,61 @@ def dispatch(detail_type, detail, *, dispatch_log=None, publish=None, now_epoch=
     publish = publish or _sns_publish
     now_epoch = now_epoch or int(time.time())
     sent = 0
-    for role in roles_for(detail_type, detail):
-        dispatch_id = f"{reference_for(detail_type, detail)}#{detail_type.upper()}#{interval_for(detail_type, detail)}#{role}"
+    roles = roles_for(detail_type, detail)
+
+    # Publish all SNS messages first. An email failure for the first recipient
+    # must not prevent the second recipient's SNS notification.
+    dispatch_ids = {}
+    for role in roles:
+        dispatch_id = (
+            f"{reference_for(detail_type, detail)}#{detail_type.upper()}#"
+            f"{interval_for(detail_type, detail)}#{role}"
+        )
+        dispatch_ids[role] = dispatch_id
         if not dispatch_log.claim(dispatch_id, now_epoch, now_epoch + DISPATCH_TTL_SECONDS):
-            logger.info("Duplicate notification skipped dispatch_id=%s", dispatch_id)
+            logger.info("Duplicate SNS notification skipped dispatch_id=%s", dispatch_id)
             continue
         try:
-            publish(_topic_for(role), {"event": detail_type, "role": role, "detail": detail}, detail_type)
+            publish(
+                _topic_for(role),
+                {"event": detail_type, "role": role, "detail": detail},
+                detail_type,
+            )
             dispatch_log.mark_sent(dispatch_id)
             sent += 1
         except Exception:
-            # Release the pending claim immediately so SQS retry can retry delivery.
             release = getattr(dispatch_log, "release_claim", None)
             if release:
                 release(dispatch_id)
             raise
+
+    # Email uses independent idempotency keys. An SES failure is retried from
+    # SQS without re-publishing any SNS notification that was already sent.
+    if EMAIL_NOTIFICATIONS_ENABLED:
+        for role in roles:
+            email_dispatch_id = f"{dispatch_ids[role]}#EMAIL"
+            if not dispatch_log.claim(
+                email_dispatch_id, now_epoch, now_epoch + DISPATCH_TTL_SECONDS
+            ):
+                logger.info(
+                    "Duplicate email notification skipped dispatch_id=%s",
+                    email_dispatch_id,
+                )
+                continue
+            try:
+                _send_email(role, detail_type, detail)
+                dispatch_log.mark_sent(email_dispatch_id)
+                sent += 1
+            except Exception:
+                release = getattr(dispatch_log, "release_claim", None)
+                if release:
+                    release(email_dispatch_id)
+                logger.exception(
+                    "Email delivery failed and will be retried role=%s event=%s",
+                    role,
+                    detail_type,
+                )
+                raise
     if sent:
         appt.emit_metric("NotificationsDispatched", sent)
     return sent
@@ -108,14 +148,8 @@ def _sns_publish(topic_arn, message, event_type):
         Subject=event_type[:99],
         MessageAttributes={"eventType": {"DataType": "String", "StringValue": event_type}},
     )
-    # Real email is outside the capstone's required notification scope. Keep the
-    # previously added SES integration opt-in and isolate failures from SNS so
-    # missing SES credentials can never cause duplicate SNS publications.
-    if EMAIL_NOTIFICATIONS_ENABLED:
-        try:
-            _send_email(message["role"], event_type, message.get("detail") or {})
-        except Exception:
-            logger.exception("Optional SES email failed; SNS notification was already published")
+    # Email delivery is handled separately in dispatch() with its own
+    # idempotency key. This prevents an SES retry from duplicating SNS messages.
 
 
 def _sender_address():
@@ -163,6 +197,8 @@ def _email_content(role, event_type, detail, recipient):
         "AppointmentBooked": "Appointment confirmed",
         "AppointmentRescheduled": "Appointment rescheduled",
         "AppointmentCancelled": "Appointment cancelled",
+        "AppointmentCompleted": "Appointment completed",
+        "AppointmentNoShow": "Appointment marked as no-show",
         "WaitlistOfferIssued": "A waitlist slot is available",
         "WaitlistOfferExpired": "Your waitlist offer has expired",
         "ReminderDue": "Appointment reminder",

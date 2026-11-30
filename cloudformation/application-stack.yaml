@@ -807,6 +807,9 @@ Resources:
           DISPATCH_LOG_TABLE_NAME: !Ref DispatchLogTableName
           PATIENT_TOPIC_ARN: !Ref PatientTopicArn
           DOCTOR_TOPIC_ARN: !Ref DoctorTopicArn
+          EMAIL_NOTIFICATIONS_ENABLED: 'true'
+          EMAIL_FROM_PARAMETER: !Sub /medislot/${Environment}/notifications/from-email
+          SMTP_CREDENTIALS_PARAMETER: !Sub /medislot/${Environment}/notifications/ses-smtp
       Tags:
         - Key: Project
           Value: MediSlot

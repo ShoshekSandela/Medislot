@@ -18,22 +18,43 @@ logger.setLevel(logging.INFO)
 def lambda_handler(event, context):
     grace_minutes = get_setting("no-show/grace-minutes", 30)
     connection = appt.connect_db()
+    marked_rows = []
     try:
         with connection.cursor() as cursor:
             cursor.execute(
-                """UPDATE appointments
-                   SET status = 'NO_SHOW', outcome_at_ist = NOW()
+                """SELECT appointment_id, patient_id, doctor_id, start_at_ist, end_at_ist
+                   FROM appointments
                    WHERE status = 'CONFIRMED'
-                     AND end_at_ist <= DATE_SUB(NOW(), INTERVAL %s MINUTE)""",
+                     AND end_at_ist <= DATE_SUB(NOW(), INTERVAL %s MINUTE)
+                   FOR UPDATE""",
                 (int(grace_minutes),),
             )
-            marked = cursor.rowcount
+            candidates = cursor.fetchall()
+            for row in candidates:
+                cursor.execute(
+                    """UPDATE appointments
+                       SET status = 'NO_SHOW', outcome_at_ist = NOW()
+                       WHERE appointment_id = %s AND status = 'CONFIRMED'""",
+                    (int(row["appointment_id"]),),
+                )
+                if cursor.rowcount == 1:
+                    marked_rows.append(row)
         connection.commit()
     except Exception:
         connection.rollback()
         raise
     finally:
         connection.close()
-    if marked:
-        appt.emit_metric("NoShowRate", marked)
-    return {"marked_no_show": marked}
+
+    if marked_rows:
+        appt.emit_metric("NoShowRate", len(marked_rows))
+        for row in marked_rows:
+            appt.publish_event("AppointmentNoShow", {
+                "appointment_id": int(row["appointment_id"]),
+                "patient_id": int(row["patient_id"]),
+                "doctor_id": int(row["doctor_id"]),
+                "status": "NO_SHOW",
+                "start_at_ist": row["start_at_ist"].isoformat() if hasattr(row["start_at_ist"], "isoformat") else str(row["start_at_ist"]),
+                "end_at_ist": row["end_at_ist"].isoformat() if hasattr(row["end_at_ist"], "isoformat") else str(row["end_at_ist"]),
+            })
+    return {"marked_no_show": len(marked_rows)}

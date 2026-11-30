@@ -190,7 +190,7 @@
      {% if s.capacityOverride %}<small class="muted">Custom capacity for this session</small>{% endif %}
     </form>
     {% endif %}
-    {% if booked_patients %}<details class="schedule-patients"><summary>{{ booked_patients|length }} booked patient(s)</summary>{% for p in booked_patients %}<div class="patient-line"><strong>{{ p.patient_first_name }} {{ p.patient_last_name }}</strong><span>{{ p.patient_phone or 'Phone unavailable' }}</span></div>{% endfor %}</details>{% endif %}
+    {% if booked_patients %}<details class="schedule-patients"><summary>{{ booked_patients|length }} booked patient(s)</summary>{% for p in booked_patients %}<div class="patient-line"><strong>{{ p.patient_first_name }} {{ p.patient_last_name }}</strong>{% if p.reschedule_count|default(0)|int > 0 %}<span class="status-pill good">Rescheduled</span>{% endif %}<span>{{ p.patient_phone or 'Phone unavailable' }}</span></div>{% endfor %}</details>{% endif %}
    </article>
   {% endfor %}
   {% for b in blackouts %}
@@ -261,7 +261,13 @@
               <td>{{ a.start_at_ist|string|replace('T',' ') }}<small>To {{ a.end_at_ist|string|replace('T',' ') }}</small></td>
               <td>{{ a.consultation_type or 'Consultation' }}</td>
               <td>₹{{ '%.2f'|format((a.consultation_fee or a.fee or 0)|float) }}</td>
-              <td><span class="status-pill {{ 'good' if status in ['CONFIRMED','COMPLETED'] else 'warning' if status == 'NO_SHOW' or status.startswith('CANCELLED') else 'muted-pill' }}">{{ 'Cancelled' if status.startswith('CANCELLED') else status|replace('_',' ')|title }}</span></td>
+              <td>
+                <span class="status-pill {{ 'good' if status in ['CONFIRMED','COMPLETED'] else 'warning' if status == 'NO_SHOW' or status.startswith('CANCELLED') else 'muted-pill' }}">{{ 'Cancelled' if status.startswith('CANCELLED') else status|replace('_',' ')|title }}</span>
+                {% if a.reschedule_count|default(0)|int > 0 %}
+                  <span class="status-pill good" title="This appointment was successfully rescheduled">Rescheduled</span>
+                  <small>Rescheduled {{ a.reschedule_count }} time{{ '' if a.reschedule_count|int == 1 else 's' }}</small>
+                {% endif %}
+              </td>
               <td>
                 {% if status in ['UPCOMING', 'CONFIRMED'] %}
                   <div class="appointment-outcome-actions">

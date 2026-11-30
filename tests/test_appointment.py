@@ -652,12 +652,18 @@ def test_doctor_can_record_outcome_without_changing_slot_seats(monkeypatch, outc
     now = datetime.now(appointment.IST).replace(tzinfo=None)
     connection = OutcomeConnection({
         "appointment_id": 71,
+        "patient_id": 7,
         "doctor_id": 42,
         "start_at_ist": now - timedelta(minutes=1),
         "end_at_ist": now + timedelta(minutes=59),
         "status": "CONFIRMED",
     })
     monkeypatch.setattr(appointment, "connect_db", lambda: connection)
+    published = []
+    monkeypatch.setattr(
+        appointment, "publish_event",
+        lambda event_type, detail: published.append((event_type, detail)) or True,
+    )
 
     result = appointment.mark_appointment_outcome(71, 42, outcome)
 
@@ -666,6 +672,8 @@ def test_doctor_can_record_outcome_without_changing_slot_seats(monkeypatch, outc
     assert connection.cursor_instance.row["outcome_at_ist"] is not None
     assert connection.committed is True
     assert connection.closed is True
+    assert published[0][0] == ("AppointmentCompleted" if outcome == "COMPLETED" else "AppointmentNoShow")
+    assert published[0][1]["patient_id"] == 7
     assert "UPDATE appointments" in connection.cursor_instance.last_sql
     # No DynamoDB seat release or cancellation code is invoked by this operation.
 
@@ -674,6 +682,7 @@ def test_doctor_cannot_mark_outcome_before_appointment_starts(monkeypatch):
     now = datetime.now(appointment.IST).replace(tzinfo=None)
     connection = OutcomeConnection({
         "appointment_id": 72,
+        "patient_id": 7,
         "doctor_id": 42,
         "start_at_ist": now + timedelta(minutes=10),
         "end_at_ist": now + timedelta(minutes=70),
@@ -692,6 +701,7 @@ def test_only_confirmed_appointments_can_receive_an_outcome(monkeypatch):
     now = datetime.now(appointment.IST).replace(tzinfo=None)
     connection = OutcomeConnection({
         "appointment_id": 73,
+        "patient_id": 7,
         "doctor_id": 42,
         "start_at_ist": now - timedelta(minutes=10),
         "end_at_ist": now + timedelta(minutes=50),
