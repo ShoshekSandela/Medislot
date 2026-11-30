@@ -1151,7 +1151,7 @@ def mark_appointment_outcome(appointment_id, doctor_id, outcome):
     try:
         with connection.cursor() as cursor:
             cursor.execute(
-                """SELECT appointment_id, patient_id, doctor_id, start_at_ist, end_at_ist, status
+                """SELECT appointment_id, doctor_id, start_at_ist, end_at_ist, status
                    FROM appointments
                    WHERE appointment_id = %s AND doctor_id = %s
                    FOR UPDATE""",
@@ -1188,16 +1188,6 @@ def mark_appointment_outcome(appointment_id, doctor_id, outcome):
                 raise ApiError(409, "Appointment status changed. Refresh and try again.")
 
         connection.commit()
-        event_type = "AppointmentCompleted" if outcome == "COMPLETED" else "AppointmentNoShow"
-        publish_event(event_type, {
-            "appointment_id": int(appointment_id),
-            "patient_id": int(row["patient_id"]),
-            "doctor_id": int(row["doctor_id"]),
-            "status": outcome,
-            "start_at_ist": row["start_at_ist"].isoformat() if hasattr(row["start_at_ist"], "isoformat") else str(row["start_at_ist"]),
-            "end_at_ist": row["end_at_ist"].isoformat() if hasattr(row["end_at_ist"], "isoformat") else str(row["end_at_ist"]),
-            "outcome_at_ist": now_ist.isoformat(timespec="seconds"),
-        })
         return {
             "appointment_id": appointment_id,
             "status": outcome,

@@ -250,25 +250,6 @@ Resources:
       SecurityGroupIds:
         - !Ref EndpointSecurityGroup
 
-  # 15a. SES SMTP interface endpoint: Notification Lambda is in private subnets
-  # and has no NAT route. Private DNS keeps email-smtp.<region>.amazonaws.com
-  # resolving to this endpoint; EndpointSecurityGroup allows TCP 587 from Lambda.
-  SesSmtpEndpoint:
-    Type: AWS::EC2::VPCEndpoint
-    Properties:
-      VpcId: !Ref MediSlotVPC
-      ServiceName: !Sub com.amazonaws.${AWS::Region}.email-smtp
-      VpcEndpointType: Interface
-      PrivateDnsEnabled: true
-      SubnetIds:
-        - !Ref PrivateSubnetA
-        - !Ref PrivateSubnetB
-      SecurityGroupIds:
-        - !Ref EndpointSecurityGroup
-      Tags:
-        - Key: Name
-          Value: !Sub medislot-${Environment}-ses-smtp-endpoint
-
   # 16. Lambda interface endpoint: required because Doctor Lambda is in private subnets
   # and synchronously invokes the Slot Materializer through the Lambda service API.
   LambdaEndpoint:

@@ -35,12 +35,12 @@ def test_booking_notifies_patient_and_doctor_once_each(sent):
     assert sorted(topic for topic, _, _ in sent) == ["arn:doctor", "arn:patient"]
 
 
-def test_doctor_cancellation_notifies_both_parties(sent):
+def test_doctor_cancellation_notifies_only_the_patient(sent):
     log = repos.MemoryDispatchLog()
     notify.dispatch("AppointmentCancelled",
                     {"appointment_id": 9, "status": "CANCELLED_BY_DOCTOR"},
                     dispatch_log=log, publish=lambda t, m, e: sent.append((t, e, m)), now_epoch=1)
-    assert sorted(topic for topic, _, _ in sent) == ["arn:doctor", "arn:patient"]
+    assert [topic for topic, _, _ in sent] == ["arn:patient"]
 
 
 def test_patient_cancellation_notifies_both(sent):
@@ -95,8 +95,8 @@ def test_reminder_dispatcher_run_twice_sends_once(sent):
                          now_epoch=10)
     second = reminder.run(rows, now, dispatch_log=log, publish=lambda t, m, e: sent.append((t, e, m)),
                           now_epoch=11)
-    assert first == 2 and second == 0  # patient and doctor each receive one reminder
-    assert len(sent) == 2
+    assert first == 1 and second == 0  # each reminder is dispatched once to the patient
+    assert len(sent) == 1
 
 
 class NoShowDB:
@@ -120,24 +120,13 @@ class NoShowDB:
                 return False
 
             def execute(self, sql, params=()):
+                assert "status = 'CONFIRMED'" in sql and "end_at_ist" in sql
+                grace = timedelta(minutes=params[0])
                 self.rowcount = 0
-                if sql.lstrip().startswith("SELECT"):
-                    assert "status = 'CONFIRMED'" in sql and "end_at_ist" in sql
-                    grace = timedelta(minutes=params[0])
-                    self.selected = [
-                        dict(row) for row in db.rows
-                        if row["status"] == "CONFIRMED"
-                        and row["end_at_ist"] + grace <= db.now
-                    ]
-                elif sql.lstrip().startswith("UPDATE"):
-                    appointment_id = params[0]
-                    for row in db.rows:
-                        if row["appointment_id"] == appointment_id and row["status"] == "CONFIRMED":
-                            row["status"] = "NO_SHOW"
-                            self.rowcount = 1
-
-            def fetchall(self):
-                return getattr(self, "selected", [])
+                for row in db.rows:
+                    if row["status"] == "CONFIRMED" and row["end_at_ist"] + grace <= db.now:
+                        row["status"] = "NO_SHOW"
+                        self.rowcount += 1
 
         class Connection:
             def cursor(self):
@@ -158,68 +147,53 @@ def test_no_show_sweeper_marks_stale_appointments_and_is_idempotent(monkeypatch)
     monkeypatch.setattr(appt, "emit_metric", lambda *a, **k: None)
     now = datetime(2026, 12, 1, 12, 0)
     rows = [
-        {"appointment_id": 1, "patient_id": 7, "doctor_id": 42, "status": "CONFIRMED",
-         "start_at_ist": now - timedelta(hours=1), "end_at_ist": now - timedelta(minutes=45)},
-        {"appointment_id": 2, "patient_id": 8, "doctor_id": 42, "status": "CONFIRMED",
-         "start_at_ist": now - timedelta(minutes=20), "end_at_ist": now - timedelta(minutes=10)},
-        {"appointment_id": 3, "patient_id": 9, "doctor_id": 42, "status": "COMPLETED",
-         "start_at_ist": now - timedelta(hours=4), "end_at_ist": now - timedelta(hours=3)},
+        {"appointment_id": 1, "status": "CONFIRMED", "end_at_ist": now - timedelta(minutes=45)},
+        {"appointment_id": 2, "status": "CONFIRMED", "end_at_ist": now - timedelta(minutes=10)},
+        {"appointment_id": 3, "status": "COMPLETED", "end_at_ist": now - timedelta(hours=3)},
     ]
     db = NoShowDB(rows, now)
     monkeypatch.setattr(appt, "connect_db", db.connect)
-    events = []
-    monkeypatch.setattr(appt, "publish_event", lambda name, detail: events.append((name, detail)) or True)
     assert no_show.lambda_handler({}, None) == {"marked_no_show": 1}
     assert no_show.lambda_handler({}, None) == {"marked_no_show": 0}
-    assert events[0][0] == "AppointmentNoShow"
-    assert events[0][1]["appointment_id"] == 1
     assert rows[0]["status"] == "NO_SHOW"
     assert rows[1]["status"] == "CONFIRMED"
     assert rows[2]["status"] == "COMPLETED"
 
 
-def test_reminders_notify_both_patient_and_doctor():
-    assert notify.roles_for("ReminderDue", {"appointment_id": 1}) == ["patient", "doctor"]
+def test_reminders_notify_patient_only_per_frozen_rule_set():
+    assert notify.roles_for("ReminderDue", {"appointment_id": 1}) == ["patient"]
 
 
 
-def test_email_failure_retries_email_without_duplicate_sns(sent, monkeypatch):
+def test_email_failure_retries_email_without_republishing_sns(sent, monkeypatch):
+    """SES failure must retry the email channel only, never duplicate SNS."""
     log = repos.MemoryDispatchLog()
     monkeypatch.setattr(notify, "EMAIL_NOTIFICATIONS_ENABLED", True)
-    monkeypatch.setattr(notify, "get_log", lambda: log)
     email_attempts = []
 
-    def fail_once(role, event_type, detail):
-        email_attempts.append((role, event_type))
+    def fail_first_email(role, event_type, detail):
+        email_attempts.append((role, event_type, detail["appointment_id"]))
         if len(email_attempts) == 1:
-            raise RuntimeError("SSM sender parameter is missing")
+            raise RuntimeError("SSM ParameterNotFound")
 
-    monkeypatch.setattr(notify, "_send_email", fail_once)
-    envelope = json.dumps({
-        "detail-type": "AppointmentRescheduled",
-        "detail": {"appointment_id": 3, "patient_id": 7, "doctor_id": 42},
-    })
-    record = {"messageId": "m-email", "body": envelope}
+    detail = {"appointment_id": 901, "patient_id": 7, "doctor_id": 42}
+    publish = lambda topic, message, event: sent.append((topic, event, message))
 
-    first = notify.lambda_handler({"Records": [record]}, None)
-    assert first["batchItemFailures"] == [{"itemIdentifier": "m-email"}]
-    assert len(sent) == 2  # both SNS messages are sent before attempting email
+    with pytest.raises(RuntimeError, match="ParameterNotFound"):
+        notify.dispatch(
+            "AppointmentBooked", detail, dispatch_log=log,
+            publish=publish, send_email=fail_first_email, now_epoch=100,
+        )
 
-    second = notify.lambda_handler({"Records": [record]}, None)
-    assert second["batchItemFailures"] == []
-    assert len(sent) == 2  # SNS was not published again
-    assert len(email_attempts) == 3  # patient email retried; doctor email sent on retry
+    # Patient SNS was delivered before its email failed; its SNS claim remains SENT.
+    assert len(sent) == 1
+    assert all(row["status"] == "SENT" for key, row in log.rows.items() if not key.endswith("#EMAIL"))
+    assert not any(key.endswith("#EMAIL") for key in log.rows)
 
-
-@pytest.mark.parametrize("event_type", [
-    "AppointmentBooked",
-    "AppointmentRescheduled",
-    "AppointmentCancelled",
-    "AppointmentCompleted",
-    "AppointmentNoShow",
-    "WaitlistOfferIssued",
-    "WaitlistOfferExpired",
-    "ReminderDue",
-])
-def test_all_selected_events_notify_both_patient_and_doctor(event_type):
-    assert notify.roles_for(event_type, {"appointment_id": 1}) == ["patient", "doctor"]
+    # On SQS retry, patient SNS is skipped; remaining delivery continues.
+    notify.dispatch(
+        "AppointmentBooked", detail, dispatch_log=log,
+        publish=publish, send_email=lambda *args: email_attempts.append(args), now_epoch=101,
+    )
+    assert len(sent) == 2, "patient SNS must not be published a second time"
+    assert len([key for key in log.rows if key.endswith("#EMAIL")]) == 2

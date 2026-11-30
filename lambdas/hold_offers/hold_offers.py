@@ -64,7 +64,7 @@ def issue_offer(repo, store, *, slot_id, doctor_id, slot_time, hold_token, now_e
         if repo.put_offer(offer):
             publish("WaitlistOfferIssued", {
                 "offer_id": offer_id, "patient_id": offer["patientId"], "slot_id": slot_id,
-                "expires_at": offer["expiresAt"], "doctor_id": offer["doctorId"],
+                "expires_at": offer["expiresAt"],
             })
             return offer
         repo.set_waitlist_status(waiter["patientId"], waiter["waitlistSortKey"], "OFFERED", "WAITING")

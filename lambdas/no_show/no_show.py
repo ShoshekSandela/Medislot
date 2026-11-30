@@ -18,43 +18,22 @@ logger.setLevel(logging.INFO)
 def lambda_handler(event, context):
     grace_minutes = get_setting("no-show/grace-minutes", 30)
     connection = appt.connect_db()
-    marked_rows = []
     try:
         with connection.cursor() as cursor:
             cursor.execute(
-                """SELECT appointment_id, patient_id, doctor_id, start_at_ist, end_at_ist
-                   FROM appointments
+                """UPDATE appointments
+                   SET status = 'NO_SHOW', outcome_at_ist = NOW()
                    WHERE status = 'CONFIRMED'
-                     AND end_at_ist <= DATE_SUB(NOW(), INTERVAL %s MINUTE)
-                   FOR UPDATE""",
+                     AND end_at_ist <= DATE_SUB(NOW(), INTERVAL %s MINUTE)""",
                 (int(grace_minutes),),
             )
-            candidates = cursor.fetchall()
-            for row in candidates:
-                cursor.execute(
-                    """UPDATE appointments
-                       SET status = 'NO_SHOW', outcome_at_ist = NOW()
-                       WHERE appointment_id = %s AND status = 'CONFIRMED'""",
-                    (int(row["appointment_id"]),),
-                )
-                if cursor.rowcount == 1:
-                    marked_rows.append(row)
+            marked = cursor.rowcount
         connection.commit()
     except Exception:
         connection.rollback()
         raise
     finally:
         connection.close()
-
-    if marked_rows:
-        appt.emit_metric("NoShowRate", len(marked_rows))
-        for row in marked_rows:
-            appt.publish_event("AppointmentNoShow", {
-                "appointment_id": int(row["appointment_id"]),
-                "patient_id": int(row["patient_id"]),
-                "doctor_id": int(row["doctor_id"]),
-                "status": "NO_SHOW",
-                "start_at_ist": row["start_at_ist"].isoformat() if hasattr(row["start_at_ist"], "isoformat") else str(row["start_at_ist"]),
-                "end_at_ist": row["end_at_ist"].isoformat() if hasattr(row["end_at_ist"], "isoformat") else str(row["end_at_ist"]),
-            })
-    return {"marked_no_show": len(marked_rows)}
+    if marked:
+        appt.emit_metric("NoShowRate", marked)
+    return {"marked_no_show": marked}

@@ -1788,7 +1788,7 @@ def doctor_schedule(connection, doctor_id, query_params):
                     p.last_name AS patient_last_name,
                     p.phone AS patient_phone,
                     a.hospital_id, a.consultation_type_id,
-                    a.start_at_ist, a.end_at_ist, a.status, a.reschedule_count
+                    a.start_at_ist, a.end_at_ist, a.status
                 FROM appointments a
                 JOIN patients p ON p.patient_id = a.patient_id
                 WHERE a.doctor_id = %s
