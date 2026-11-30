@@ -290,6 +290,7 @@ def lambda_handler(event, context):
                         a.end_at_ist,
                         a.timezone,
                         a.status,
+                        a.reschedule_count,
                         a.outcome_at_ist,
                         COALESCE(NULLIF(a.consultation_fee, 0), ct.consultation_fee) AS appointment_fee,
                         a.created_at,

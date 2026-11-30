@@ -277,9 +277,31 @@ def start_reschedule(event, patient_id, *, client=None, state_machine_arn=None):
     arn = state_machine_arn or os.environ.get(STATE_MACHINE_ARN_ENV, "")
     if not arn:
         raise ApiError(503, "Rescheduling is not configured in this environment")
+    # Read the current reschedule count so a later, legitimate reschedule to
+    # the same target gets a new Step Functions execution name. A retry of the
+    # same request before the saga commits keeps the same name and is idempotent.
+    connection = appt.connect_db()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT patient_id, status, reschedule_count FROM appointments WHERE appointment_id = %s",
+                (appointment_id,),
+            )
+            appointment = cursor.fetchone()
+    finally:
+        connection.close()
+
+    if not appointment or int(appointment["patient_id"]) != int(patient_id):
+        raise ApiError(404, "Appointment was not found")
+    if str(appointment["status"]).upper() != "CONFIRMED":
+        raise ApiError(409, "Only confirmed appointments can be rescheduled")
+    current_reschedule_count = int(appointment.get("reschedule_count") or 0)
+
     client = client or get_sfn()
-    digest = hashlib.sha256(f"{appointment_id}|{target}".encode("utf-8")).hexdigest()[:16]
-    name = f"resched-{appointment_id}-{digest}"
+    digest = hashlib.sha256(
+        f"{appointment_id}|{current_reschedule_count}|{target}".encode("utf-8")
+    ).hexdigest()[:16]
+    name = f"resched-{appointment_id}-{current_reschedule_count}-{digest}"
     payload = {"patient_id": patient_id, "appointment_id": appointment_id,
                "target_slot_time": target, "correlation_id": event.get("correlation_id", name)}
     try:

@@ -45,6 +45,9 @@ class FakeCursor:
         if sql_norm.startswith("SELECT * FROM appointments"):
             row = self.db.rows.get(params[0])
             self.result = dict(row) if row else None
+        elif sql_norm.startswith("SELECT patient_id, status, reschedule_count FROM appointments"):
+            row = self.db.rows.get(params[0])
+            self.result = dict(row) if row else None
         elif sql_norm.startswith("SELECT slot_id, reschedule_count, status FROM appointments"):
             row = self.db.rows.get(params[0])
             self.result = dict(row) if row else None
@@ -269,7 +272,7 @@ def patch_event(appointment_id, target, patient_role="patient", patient_id="7"):
     }
 
 
-def test_patch_starts_one_execution_and_retry_reuses_it(monkeypatch):
+def test_patch_starts_one_execution_and_retry_reuses_it(monkeypatch, world):
     monkeypatch.setenv("RESCHEDULE_STATE_MACHINE_ARN", "arn:sm")
     sfn = FakeSfn()
     monkeypatch.setattr(rs, "get_sfn", lambda: sfn)
@@ -277,6 +280,13 @@ def test_patch_starts_one_execution_and_retry_reuses_it(monkeypatch):
     second = rs.lambda_handler(patch_event(1, iso(TARGET_START)), None)
     assert first["statusCode"] == 202 and second["statusCode"] == 202
     assert len(sfn.existing) == 1, "a retried PATCH must not start a second saga"
+    first_name = sfn.calls[0][0]
+    world["db"].rows[1]["reschedule_count"] = 1
+    next_target = iso(TARGET_START + timedelta(days=1))
+    third = rs.lambda_handler(patch_event(1, next_target), None)
+    assert third["statusCode"] == 202
+    assert len(sfn.existing) == 2
+    assert sfn.calls[-1][0] != first_name, "a later reschedule must have a distinct execution name"
 
 
 def test_patch_requires_patient_role(monkeypatch):
