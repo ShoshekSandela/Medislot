@@ -32,6 +32,7 @@ CHECKS=(
   "secretsmanager:CreateSecret|arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:rds!db-example"
   "kms:CreateGrant|*"
   "lambda:CreateFunction|arn:aws:lambda:${REGION}:${ACCOUNT}:function:medislot-${ENV_NAME}-appointment"
+  "lambda:CreateFunction|arn:aws:lambda:${REGION}:${ACCOUNT}:function:medislot-${ENV_NAME}-email-delivery"
   "lambda:CreateEventSourceMapping|*"
   "apigateway:POST|arn:aws:apigateway:${REGION}::/restapis"
   "states:CreateStateMachine|arn:aws:states:${REGION}:${ACCOUNT}:stateMachine:medislot-${ENV_NAME}-reschedule-saga"

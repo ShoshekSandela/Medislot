@@ -630,9 +630,49 @@ Resources:
                   - !Sub arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:medislot-${Environment}-doctor-notifications
               - Effect: Allow
                 Action:
+                  - lambda:InvokeFunction
+                Resource:
+                  - !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:medislot-${Environment}-email-delivery
+              - Effect: Allow
+                Action:
                   - cloudwatch:PutMetricData
                 Resource:
                   - '*'
+
+  EmailDeliveryLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Execution role for the SES email delivery Lambda (outside the VPC)
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - lambda.amazonaws.com
+            Action:
+              - sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: ReadNotificationSenderAddress
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/medislot/${Environment}/notifications/from-email
+        - PolicyName: SendMediSlotEmails
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ses:SendEmail
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/*
 
   ReminderLambdaRole:
     Type: AWS::IAM::Role
@@ -681,6 +721,11 @@ Resources:
                 Resource:
                   - !Sub arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:medislot-${Environment}-patient-notifications
                   - !Sub arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:medislot-${Environment}-doctor-notifications
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource:
+                  - !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:medislot-${Environment}-email-delivery
               - Effect: Allow
                 Action:
                   - cloudwatch:PutMetricData
@@ -821,6 +866,8 @@ Outputs:
     Value: !GetAtt NotificationLambdaRole.Arn
   ReminderLambdaRoleArn:
     Value: !GetAtt ReminderLambdaRole.Arn
+  EmailDeliveryLambdaRoleArn:
+    Value: !GetAtt EmailDeliveryLambdaRole.Arn
   NoShowLambdaRoleArn:
     Value: !GetAtt NoShowLambdaRole.Arn
   RescheduleStateMachineRoleArn:

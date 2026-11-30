@@ -187,9 +187,10 @@ class DynamoDispatchLog:
             self.table.update_item(
                 Key={"dispatchId": dispatch_id},
                 UpdateExpression="SET #s = :pending, claimedAt = :now",
-                ConditionExpression="#s = :pending AND claimedAt <= :stale",
+                ConditionExpression="#s = :failed OR (#s = :pending AND claimedAt <= :stale)",
                 ExpressionAttributeNames={"#s": "status"},
-                ExpressionAttributeValues={":pending": "PENDING", ":now": now_epoch,
+                ExpressionAttributeValues={":pending": "PENDING", ":failed": "FAILED",
+                                           ":now": now_epoch,
                                            ":stale": now_epoch - self.STALE_AFTER_SECONDS},
             )
             return True
@@ -206,6 +207,14 @@ class DynamoDispatchLog:
             ExpressionAttributeValues={":sent": "SENT"},
         )
 
+    def mark_failed(self, dispatch_id):
+        self.table.update_item(
+            Key={"dispatchId": dispatch_id},
+            UpdateExpression="SET #s = :failed",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={":failed": "FAILED"},
+        )
+
 
 class MemoryDispatchLog:
     def __init__(self):
@@ -218,7 +227,11 @@ class MemoryDispatchLog:
             if row is None:
                 self.rows[dispatch_id] = {"status": "PENDING", "claimedAt": now_epoch}
                 return True
-            if row["status"] == "PENDING" and row["claimedAt"] <= now_epoch - DynamoDispatchLog.STALE_AFTER_SECONDS:
+            if row["status"] == "FAILED" or (
+                row["status"] == "PENDING"
+                and row["claimedAt"] <= now_epoch - DynamoDispatchLog.STALE_AFTER_SECONDS
+            ):
+                row["status"] = "PENDING"
                 row["claimedAt"] = now_epoch
                 return True
             return False
@@ -226,6 +239,10 @@ class MemoryDispatchLog:
     def mark_sent(self, dispatch_id):
         with self.lock:
             self.rows[dispatch_id]["status"] = "SENT"
+
+    def mark_failed(self, dispatch_id):
+        with self.lock:
+            self.rows[dispatch_id]["status"] = "FAILED"
 
 
 def now_epoch():
