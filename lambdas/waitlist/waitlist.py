@@ -127,6 +127,13 @@ def list_for_patient(patient_id):
         if entry.get("status") == "WAITING":
             queue = repo.waiting_for_slot(entry["slotId"])
             view["position"] = [q["waitlistSortKey"] for q in queue].index(entry["waitlistSortKey"]) + 1
+        elif entry.get("status") == "OFFERED":
+            offer = repo.pending_offer_for_entry(
+                patient_id, entry["slotId"], entry["waitlistSortKey"]
+            )
+            if offer:
+                view["offer_id"] = offer.get("offerId")
+                view["expires_at"] = offer.get("expiresAt")
         result.append(view)
     return result
 

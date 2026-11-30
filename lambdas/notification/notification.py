@@ -29,6 +29,7 @@ EMAIL_FROM_PARAMETER = os.environ.get("EMAIL_FROM_PARAMETER", f"/medislot/{os.en
 SMTP_CREDENTIALS_PARAMETER = os.environ.get("SMTP_CREDENTIALS_PARAMETER", f"/medislot/{os.environ.get('ENVIRONMENT', 'dev')}/notifications/ses-smtp")
 SMTP_HOST = f"email-smtp.{REGION}.amazonaws.com"
 SMTP_PORT = 587
+EMAIL_NOTIFICATIONS_ENABLED = os.environ.get("EMAIL_NOTIFICATIONS_ENABLED", "false").strip().lower() == "true"
 DISPATCH_TTL_SECONDS = 7 * 24 * 60 * 60
 
 _log = None
@@ -49,7 +50,8 @@ def roles_for(detail_type, detail):
     if detail_type in {"WaitlistOfferIssued", "WaitlistOfferExpired"}:
         return ["patient"]
     if detail_type == "ReminderDue":
-        return ["patient", "doctor"]
+        # Frozen Rule Set: reminders are sent to the patient only.
+        return ["patient"]
     return []
 
 
@@ -94,7 +96,7 @@ def dispatch(detail_type, detail, *, dispatch_log=None, publish=None, now_epoch=
 
 
 def _sns_publish(topic_arn, message, event_type):
-    """Preserve SNS fan-out and send the same notification to the recipient by SES."""
+    """Publish the required SNS notification; optional SES must never block SNS delivery."""
     global _sns
     if not topic_arn:
         raise RuntimeError("SNS topic ARN is not configured for notification delivery")
@@ -106,7 +108,14 @@ def _sns_publish(topic_arn, message, event_type):
         Subject=event_type[:99],
         MessageAttributes={"eventType": {"DataType": "String", "StringValue": event_type}},
     )
-    _send_email(message["role"], event_type, message.get("detail") or {})
+    # Real email is outside the capstone's required notification scope. Keep the
+    # previously added SES integration opt-in and isolate failures from SNS so
+    # missing SES credentials can never cause duplicate SNS publications.
+    if EMAIL_NOTIFICATIONS_ENABLED:
+        try:
+            _send_email(message["role"], event_type, message.get("detail") or {})
+        except Exception:
+            logger.exception("Optional SES email failed; SNS notification was already published")
 
 
 def _sender_address():

@@ -6,7 +6,7 @@ from flask import (
     Blueprint, flash, redirect, render_template, request, session, url_for
 )
 
-from ..api_client import APIError, get, post, put
+from ..api_client import APIError, get, patch, post, put, delete
 from ..auth import clear_session, login_session, patient_required
 
 bp = Blueprint("patient", __name__, url_prefix="/patient")
@@ -413,6 +413,188 @@ def booking_history():
         refund_by_appointment=refund_by_appointment,
         active_page="booking-history", today=_today_ist().isoformat(),
     )
+
+
+@bp.get("/waitlists")
+@patient_required
+def waitlists():
+    """Show the signed-in patient's active waitlists and live hold offers."""
+    profile = _safe_profile()
+    rows = []
+    try:
+        result = get("/patients/me/waitlists")
+        rows = result.get("waitlists", []) if isinstance(result, dict) else []
+        if not isinstance(rows, list):
+            rows = []
+    except APIError as exc:
+        flash(exc.message, "error")
+
+    doctor_cache = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        doctor_id = str(row.get("doctorId") or "")
+        if doctor_id and doctor_id not in doctor_cache:
+            try:
+                doctor_data = get(f"/doctors/{int(doctor_id)}")
+                if isinstance(doctor_data, dict):
+                    doctor_data = doctor_data.get("doctor") or doctor_data.get("profile") or doctor_data
+                doctor_cache[doctor_id] = doctor_data if isinstance(doctor_data, dict) else {}
+            except (APIError, TypeError, ValueError):
+                doctor_cache[doctor_id] = {}
+        doctor = doctor_cache.get(doctor_id, {})
+        doctor_name = " ".join(
+            part for part in (doctor.get("first_name"), doctor.get("last_name")) if part
+        )
+        row["doctor_name"] = doctor_name or (f"Doctor #{doctor_id}" if doctor_id else "Doctor details unavailable")
+        row["specialisations_display"] = doctor.get("specialisations") or doctor.get("specialisation_name") or ""
+        try:
+            slot_dt = datetime.fromisoformat(str(row.get("slotTime", "")).replace("Z", "+00:00"))
+            if slot_dt.tzinfo is None:
+                slot_dt = slot_dt.replace(tzinfo=ZoneInfo("UTC"))
+            slot_dt = slot_dt.astimezone(ZoneInfo("Asia/Kolkata"))
+            row["slot_display"] = slot_dt.strftime("%d %b %Y, %I:%M %p")
+        except (TypeError, ValueError):
+            row["slot_display"] = str(row.get("slotTime") or "Time unavailable")
+        try:
+            expires = row.get("expires_at")
+            row["expires_display"] = datetime.fromtimestamp(int(expires), ZoneInfo("Asia/Kolkata")).strftime("%d %b %Y, %I:%M %p IST") if expires else None
+        except (TypeError, ValueError, OSError):
+            row["expires_display"] = None
+
+    try:
+        directory = get("/doctors", params={"page": 1, "page_size": 100})
+    except APIError:
+        directory = {"doctors": [], "pagination": {"total": 0, "total_pages": 1, "page": 1}}
+    return render_template(
+        "components/patient_dashboard.html", profile=profile, doctors=None,
+        directory=directory, filters={}, selected_doctor=None, availability=None,
+        bookings=None, waitlists=rows, active_page="waitlists",
+        today=_today_ist().isoformat(),
+    )
+
+
+@bp.post("/waitlists/join")
+@patient_required
+def join_waitlist():
+    slot_id = (request.form.get("slot_id") or "").strip()
+    doctor_id = request.form.get("doctor_id", "").strip()
+    selected_date = request.form.get("date") or _today_ist().isoformat()
+    if not slot_id:
+        flash("The selected slot is missing. Refresh the doctor's slots and try again.", "error")
+    else:
+        try:
+            post("/waitlist", {"slot_id": slot_id})
+            flash("You joined the waitlist. We will notify you if a seat becomes available.", "success")
+        except APIError as exc:
+            flash(exc.message, "error")
+    if doctor_id.isdigit():
+        return redirect(url_for("patient.doctor_detail", doctor_id=int(doctor_id), date=selected_date))
+    return redirect(url_for("patient.waitlists"))
+
+
+@bp.post("/waitlists/leave")
+@patient_required
+def leave_waitlist():
+    slot_id = (request.form.get("slot_id") or "").strip()
+    try:
+        delete("/waitlist", {"slot_id": slot_id})
+        flash("You left the waitlist.", "success")
+    except APIError as exc:
+        flash(exc.message, "error")
+    return redirect(url_for("patient.waitlists"))
+
+
+@bp.post("/waitlists/offers/<offer_id>/accept")
+@patient_required
+def accept_waitlist_offer(offer_id):
+    try:
+        result = post(f"/waitlist-offers/{offer_id}/accept", {})
+        payload = result.get("result", {}) if isinstance(result, dict) else {}
+        flash(
+            f"Waitlist offer accepted. Appointment reference: {payload.get('appointment_id', 'confirmed')}.",
+            "success",
+        )
+    except APIError as exc:
+        flash(exc.message, "error")
+    return redirect(url_for("patient.waitlists"))
+
+
+@bp.get("/reschedule/<int:appointment_id>")
+@patient_required
+def reschedule_form(appointment_id):
+    selected_date = request.args.get("date") or _today_ist().isoformat()
+    try:
+        selected_date = date.fromisoformat(selected_date).isoformat()
+    except (TypeError, ValueError):
+        selected_date = _today_ist().isoformat()
+    try:
+        detail_result = get(f"/appointments/{appointment_id}")
+        booking = detail_result.get("appointment", {}) if isinstance(detail_result, dict) else {}
+        doctor_id = int(booking.get("doctor_id") or booking.get("doctorId"))
+        availability = get(
+            f"/doctors/{doctor_id}/slots",
+            params={"start_date": selected_date, "end_date": selected_date},
+        )
+        raw_slots = availability.get("slots", []) if isinstance(availability, dict) else []
+        consultation_id = str(booking.get("consultation_type_id") or booking.get("consultationTypeId") or "")
+        target_slots = []
+        for slot in raw_slots:
+            slot = dict(slot)
+            slot_type = str(slot.get("consultationTypeId") or slot.get("consultation_type_id") or "")
+            status = str(slot.get("status") or "").upper()
+            try:
+                free = int(slot.get("freeSeats", slot.get("free_seats", 0)) or 0)
+            except (TypeError, ValueError):
+                free = 0
+            slot_time = str(slot.get("slotTime") or "")
+            if not slot_time or slot_type != consultation_id or free <= 0 or status not in {"AVAILABLE", "OPEN", "PARTIALLY_BOOKED"}:
+                continue
+            if str(slot.get("slotId") or "") == str(booking.get("slot_id") or ""):
+                continue
+            try:
+                parsed = datetime.fromisoformat(slot_time.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=ZoneInfo("UTC"))
+                parsed = parsed.astimezone(ZoneInfo("Asia/Kolkata"))
+                slot["display_time"] = parsed.strftime("%I:%M %p").lstrip("0")
+            except ValueError:
+                slot["display_time"] = slot_time
+            target_slots.append(slot)
+        profile = _safe_profile()
+        try:
+            directory = get("/doctors", params={"page": 1, "page_size": 100})
+        except APIError:
+            directory = {"doctors": [], "pagination": {"total": 0, "total_pages": 1, "page": 1}}
+        return render_template(
+            "components/patient_dashboard.html", profile=profile, doctors=None,
+            directory=directory, filters={}, selected_doctor=None, availability=None,
+            bookings=None, reschedule_booking=booking, target_slots=target_slots,
+            reschedule_date=selected_date, reschedule_error=None,
+            active_page="reschedule", today=_today_ist().isoformat(),
+        )
+    except (APIError, TypeError, ValueError) as exc:
+        message = exc.message if isinstance(exc, APIError) else "Appointment details are incomplete."
+        flash(message, "error")
+        return redirect(url_for("patient.booking_history") + "#booking-history")
+
+
+@bp.post("/reschedule/<int:appointment_id>")
+@patient_required
+def submit_reschedule(appointment_id):
+    target_slot_time = (request.form.get("target_slot_time") or "").strip()
+    if not target_slot_time:
+        flash("Choose an available target slot.", "error")
+        return redirect(url_for("patient.reschedule_form", appointment_id=appointment_id))
+    try:
+        result = patch(f"/appointments/{appointment_id}", {"target_slot_time": target_slot_time})
+        flash(
+            "Your reschedule request has started. Refresh booking history shortly to confirm the new appointment time.",
+            "success",
+        )
+    except APIError as exc:
+        flash(exc.message, "error")
+    return redirect(url_for("patient.booking_history") + "#booking-history")
 
 
 @bp.post("/logout")

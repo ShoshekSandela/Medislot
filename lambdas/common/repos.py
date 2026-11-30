@@ -75,6 +75,18 @@ class DynamoWaitlistRepo:
     def get_offer(self, offer_id):
         return self.offers.get_item(Key={"offerId": offer_id}, ConsistentRead=True).get("Item")
 
+    def pending_offer_for_entry(self, patient_id, slot_id, waitlist_sort_key):
+        """Return the live offer associated with one patient's OFFERED entry."""
+        response = self.offers.query(
+            IndexName="slot-status-index",
+            KeyConditionExpression=Key("slotId").eq(slot_id) & Key("offerStatus").eq("PENDING"),
+            FilterExpression=Attr("patientId").eq(str(patient_id))
+                & Attr("waitlistSortKey").eq(waitlist_sort_key),
+            ConsistentRead=False,
+        )
+        rows = response.get("Items", [])
+        return rows[0] if rows else None
+
     def set_offer_status(self, offer_id, expect, new, extra=None):
         names = {"#s": "offerStatus"}
         values = {":new": new, ":expect": expect}
@@ -148,6 +160,16 @@ class MemoryWaitlistRepo:
         with self.lock:
             item = self.offers.get(offer_id)
             return dict(item) if item else None
+
+    def pending_offer_for_entry(self, patient_id, slot_id, waitlist_sort_key):
+        with self.lock:
+            for item in self.offers.values():
+                if (str(item.get("patientId")) == str(patient_id)
+                        and item.get("slotId") == slot_id
+                        and item.get("waitlistSortKey") == waitlist_sort_key
+                        and item.get("offerStatus") == "PENDING"):
+                    return dict(item)
+        return None
 
     def set_offer_status(self, offer_id, expect, new, extra=None):
         with self.lock:

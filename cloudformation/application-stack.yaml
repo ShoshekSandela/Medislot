@@ -262,6 +262,8 @@ Resources:
           DB_HOST: !Ref DatabaseHost
           DB_NAME: !Ref DatabaseName
           PROFILE_PHOTOS_BUCKET: !Ref ProfilePhotosBucketName
+          WAITLIST_TABLE_NAME: !Ref WaitlistTableName
+          HOLD_OFFERS_TABLE_NAME: !Ref HoldOffersTableName
       Tags:
         - Key: Project
           Value: MediSlot

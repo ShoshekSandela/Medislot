@@ -162,8 +162,12 @@ def put(path, data):
     return request("PUT", path, json=data)
 
 
-def delete(path):
-    return request("DELETE", path)
+def patch(path, data):
+    return request("PATCH", path, json=data)
+
+
+def delete(path, data=None):
+    return request("DELETE", path, json=data)
 
 
 def upload_to_presigned(url, content_type, blob):

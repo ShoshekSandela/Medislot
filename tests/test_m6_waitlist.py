@@ -326,3 +326,18 @@ def test_unknown_hold_event_is_rejected(env):
     import pytest as _pytest
     with _pytest.raises(ValueError):
         ho.lambda_handler({"action": "something-else"}, None)
+
+
+def test_list_for_patient_includes_live_offer_acceptance_details(env):
+    join_patients(env, [101])
+    free_the_seat(env)
+    offer = ho.issue_for_freed_seat(
+        freed_detail(env), repo=env["repo"], store=env["store"],
+        now_epoch=NOW_EPOCH, publish=env["publish"],
+    )
+    rows = wl.list_for_patient(101)
+    assert len(rows) == 1
+    assert rows[0]["status"] == "OFFERED"
+    assert rows[0]["offer_id"] == offer["offerId"]
+    assert rows[0]["expires_at"] == offer["expiresAt"]
+

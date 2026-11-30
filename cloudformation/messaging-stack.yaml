@@ -13,7 +13,7 @@ Parameters:
 Resources:
 
   # =========================================================
-  # SNS notification fan-out; Notification Lambda additionally delivers email through SES
+  # SNS notification fan-out required by the capstone; optional SES is disabled by default
   # =========================================================
 
   PatientNotificationsTopic:

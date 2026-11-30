@@ -95,8 +95,8 @@ def test_reminder_dispatcher_run_twice_sends_once(sent):
                          now_epoch=10)
     second = reminder.run(rows, now, dispatch_log=log, publish=lambda t, m, e: sent.append((t, e, m)),
                           now_epoch=11)
-    assert first == 2 and second == 0  # patient and doctor receive each reminder
-    assert len(sent) == 2
+    assert first == 1 and second == 0  # each reminder is dispatched once to the patient
+    assert len(sent) == 1
 
 
 class NoShowDB:
@@ -160,5 +160,6 @@ def test_no_show_sweeper_marks_stale_appointments_and_is_idempotent(monkeypatch)
     assert rows[2]["status"] == "COMPLETED"
 
 
-def test_reminders_notify_patient_and_doctor():
-    assert notify.roles_for("ReminderDue", {"appointment_id": 1}) == ["patient", "doctor"]
+def test_reminders_notify_patient_only_per_frozen_rule_set():
+    assert notify.roles_for("ReminderDue", {"appointment_id": 1}) == ["patient"]
+

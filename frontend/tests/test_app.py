@@ -109,3 +109,34 @@ def test_patient_can_submit_slot_booking(client):
     })
     assert response.status_code == 302
     assert "/patient/doctors/9?date=2026-11-25" in response.headers["Location"]
+
+
+def test_patient_dashboard_exposes_milestone6_waitlists(client):
+    client.post("/patient/login", data={
+        "email": "patient@example.com", "password": "StrongPassword123!"
+    })
+    response = client.get("/patient/dashboard")
+    assert response.status_code == 200
+    assert b"MILESTONE 6" in response.data
+    assert b"Waitlists &amp; Offers" in response.data
+
+
+def test_patient_waitlists_page_renders(client):
+    client.post("/patient/login", data={
+        "email": "patient@example.com", "password": "StrongPassword123!"
+    })
+    response = client.get("/patient/waitlists")
+    assert response.status_code == 200
+    assert b"Waitlists &amp; Hold Offers" in response.data
+    assert b"No waitlists yet" in response.data
+
+
+def test_patient_reschedule_page_shows_matching_slots(client):
+    client.post("/patient/login", data={
+        "email": "patient@example.com", "password": "StrongPassword123!"
+    })
+    response = client.get("/patient/reschedule/123?date=2026-12-01")
+    assert response.status_code == 200
+    assert b"Reschedule appointment" in response.data
+    assert b"target_slot_time" in response.data
+    assert b"10:00 AM IST" in response.data
