@@ -190,124 +190,6 @@ def test_reminders_notify_patient_and_doctor():
 
 
 
-def test_missing_sender_parameter_reports_exact_setup_command(monkeypatch):
-    from botocore.exceptions import ClientError
-
-    class MissingParameterSSM:
-        def get_parameter(self, **kwargs):
-            raise ClientError(
-                {"Error": {"Code": "ParameterNotFound", "Message": "not found"}},
-                "GetParameter",
-            )
-
-    monkeypatch.setattr(notify, "_ssm", MissingParameterSSM())
-    monkeypatch.setattr(notify, "_email_from", None)
-    monkeypatch.setenv("ENVIRONMENT", "dev")
-    with pytest.raises(RuntimeError, match=r"/medislot/dev/notifications/from-email") as error:
-        notify._sender_address()
-    assert "scripts/setup-email-notifications.sh" in str(error.value)
-
-
-def test_email_failure_retries_email_without_republishing_sns(sent, monkeypatch):
-    """SES failure must retry the email channel only, never duplicate SNS."""
-    log = repos.MemoryDispatchLog()
-    monkeypatch.setattr(notify, "EMAIL_NOTIFICATIONS_ENABLED", True)
-    email_attempts = []
-
-    def fail_first_email(role, event_type, detail):
-        email_attempts.append((role, event_type, detail["appointment_id"]))
-        if len(email_attempts) == 1:
-            raise RuntimeError("SSM ParameterNotFound")
-
-    detail = {"appointment_id": 901, "patient_id": 7, "doctor_id": 42}
-    publish = lambda topic, message, event: sent.append((topic, event, message))
-
-    with pytest.raises(RuntimeError, match="ParameterNotFound"):
-        notify.dispatch(
-            "AppointmentBooked", detail, dispatch_log=log,
-            publish=publish, send_email=fail_first_email, now_epoch=100,
-        )
-
-    # Patient SNS was delivered before its email failed; its SNS claim remains SENT.
-    assert len(sent) == 1
-    assert all(row["status"] == "SENT" for key, row in log.rows.items() if not key.endswith("#EMAIL"))
-    assert not any(key.endswith("#EMAIL") for key in log.rows)
-
-    # On SQS retry, patient SNS is skipped; remaining delivery continues.
-    notify.dispatch(
-        "AppointmentBooked", detail, dispatch_log=log,
-        publish=publish, send_email=lambda *args: email_attempts.append(args), now_epoch=101,
-    )
-    assert len(sent) == 2, "patient SNS must not be published a second time"
-    assert len([key for key in log.rows if key.endswith("#EMAIL")]) == 2
-
-
-def test_missing_email_configuration_is_skipped_not_retried(sent, monkeypatch):
-    """A missing SSM parameter must not loop the SQS record until it hits the DLQ."""
-    log = repos.MemoryDispatchLog()
-    monkeypatch.setattr(notify, "EMAIL_NOTIFICATIONS_ENABLED", True)
-    attempts = []
-
-    def not_configured(role, event_type, detail):
-        attempts.append(role)
-        raise notify.EmailConfigurationError("SES sender parameter is missing")
-
-    detail = {"appointment_id": 11, "patient_id": 7, "doctor_id": 42}
-    # Does not raise -> lambda_handler reports no batchItemFailures for the record.
-    notify.dispatch("AppointmentBooked", detail, dispatch_log=log,
-                    publish=lambda t, m, e: sent.append((t, e, m)),
-                    send_email=not_configured, now_epoch=100)
-    assert attempts == ["patient", "doctor"], "both recipients are processed"
-    assert len(sent) == 2, "SNS is still delivered to both recipients"
-    assert not any(key.endswith("#EMAIL") for key in log.rows)
-
-
-def test_lambda_handler_acknowledges_record_when_email_not_configured(sent, monkeypatch):
-    monkeypatch.setattr(notify, "EMAIL_NOTIFICATIONS_ENABLED", True)
-    monkeypatch.setattr(notify, "_log", repos.MemoryDispatchLog())
-
-    def not_configured(*args):
-        raise notify.EmailConfigurationError("missing")
-
-    monkeypatch.setattr(notify, "_send_email", not_configured)
-    body = json.dumps({"detail-type": "AppointmentBooked",
-                       "detail": {"appointment_id": 12, "patient_id": 7, "doctor_id": 42}})
-    result = notify.lambda_handler({"Records": [{"messageId": "m1", "body": body}]}, None)
-    assert result == {"batchItemFailures": []}
-
-
-def test_missing_parameter_is_cached_briefly(monkeypatch):
-    from botocore.exceptions import ClientError
-    calls = []
-
-    class MissingParameterSSM:
-        def get_parameter(self, **kwargs):
-            calls.append(kwargs["Name"])
-            raise ClientError({"Error": {"Code": "ParameterNotFound", "Message": "x"}}, "GetParameter")
-
-    monkeypatch.setattr(notify, "_ssm", MissingParameterSSM())
-    monkeypatch.setattr(notify, "_email_from", None)
-    monkeypatch.setattr(notify, "_config_error", None)
-    for _ in range(3):
-        with pytest.raises(notify.EmailConfigurationError):
-            notify._sender_address()
-    assert len(calls) == 1
-    monkeypatch.setattr(notify, "_config_error", None)
-
-
-def test_transient_email_errors_are_still_retried(sent, monkeypatch):
-    log = repos.MemoryDispatchLog()
-    monkeypatch.setattr(notify, "EMAIL_NOTIFICATIONS_ENABLED", True)
-
-    def smtp_timeout(*args):
-        raise TimeoutError("SMTP endpoint timed out")
-
-    with pytest.raises(TimeoutError):
-        notify.dispatch("AppointmentBooked", {"appointment_id": 13, "patient_id": 7, "doctor_id": 42},
-                        dispatch_log=log, publish=lambda t, m, e: sent.append((t, e, m)),
-                        send_email=smtp_timeout, now_epoch=100)
-
-
 SUMMARY = {
     "appointment_id": 10, "start_at_ist": datetime(2026, 12, 21, 11, 0),
     "end_at_ist": datetime(2026, 12, 21, 12, 0), "consultation_fee": "1000.00",
@@ -320,7 +202,7 @@ SUMMARY = {
 
 def test_patient_booking_email_is_formal_and_complete():
     from lambdas.notification import email_templates
-    subject, text, html = email_templates.build_email(
+    subject, text = email_templates.build_email(
         "patient", "AppointmentBooked", {"appointment_id": 10},
         {"first_name": "Shoshek", "last_name": "Pat"}, SUMMARY)
     assert subject == "MediSlot: Appointment Confirmed – 21 Dec 2026"
@@ -329,43 +211,34 @@ def test_patient_booking_email_is_formal_and_complete():
                      "Monday, 21 December 2026", "11:00 AM to 12:00 PM (IST)", "INR 1,000.00",
                      "Booking reference", "Regards,", "Please do not reply"]:
         assert expected in text
-        assert expected.replace("&", "&amp;") in html or expected in html
-    assert "<table" in html and "Status / reminder" not in text
+    assert "Status / reminder" not in text
 
 
 def test_doctor_and_event_specific_wording():
     from lambdas.notification import email_templates
-    _, text, _ = email_templates.build_email(
+    _, text = email_templates.build_email(
         "doctor", "AppointmentCancelled", {"appointment_id": 10, "cancellation_type": "PATIENT"},
         {"first_name": "Shoshek", "last_name": "Doc"}, SUMMARY)
     assert text.startswith("Dear Dr. Shoshek Doc,")
     assert "cancelled by the patient" in text
     assert "Patient" in text and "Consultation fee" not in text
 
-    _, text, _ = email_templates.build_email(
+    _, text = email_templates.build_email(
         "patient", "AppointmentCancelled",
         {"appointment_id": 10, "cancellation_type": "PATIENT", "refund_amount": "500.00", "refund_percentage": "50"},
         {"first_name": "Shoshek"}, SUMMARY)
     assert "INR 500.00 (50% of the fee)" in text
 
     # Rescheduled emails show the NEW time carried in the event payload.
-    _, text, _ = email_templates.build_email(
+    _, text = email_templates.build_email(
         "patient", "AppointmentRescheduled",
         {"appointment_id": 10, "start_at_ist": "2026-12-14T13:00:00", "end_at_ist": "2026-12-14T14:00:00"},
         {"first_name": "Shoshek"}, SUMMARY)
     assert "Monday, 14 December 2026" in text and "1:00 PM to 2:00 PM (IST)" in text
 
-    _, text, _ = email_templates.build_email(
+    _, text = email_templates.build_email(
         "patient", "ReminderDue", {"appointment_id": 10, "interval": "2H"}, {"first_name": "A"}, SUMMARY)
     assert "in about 2 hours" in text
-
-
-def test_html_email_escapes_user_supplied_values():
-    from lambdas.notification import email_templates
-    _, _, html = email_templates.build_email(
-        "patient", "AppointmentBooked", {"appointment_id": 1},
-        {"first_name": "<script>alert(1)</script>"}, SUMMARY)
-    assert "<script>" not in html and "&lt;script&gt;" in html
 
 
 def test_every_notification_event_is_routed_to_the_notification_queue():
@@ -389,7 +262,7 @@ def test_reminder_and_notification_lambdas_send_email_through_sns():
     for name, nxt in [("  NotificationLambda:", "  ReminderLambda:"), ("  ReminderLambda:", "  NoShowLambda:")]:
         block = text[text.index(name):text.index(nxt)]
         assert "PATIENT_TOPIC_ARN" in block and "DOCTOR_TOPIC_ARN" in block
-        assert "EMAIL_NOTIFICATIONS_ENABLED: 'false'" in block  # SES path off; SNS delivers email
+        assert "EMAIL_NOTIFICATIONS_ENABLED" not in block, "SES was removed; SNS delivers email"
     auth = text[text.index("Handler: lambdas.authentication.authentication.lambda_handler"):]
     auth = auth[:auth.index("Tags:")]
     assert "PATIENT_TOPIC_ARN" in auth, "registration must be able to subscribe new users"
@@ -400,29 +273,8 @@ def test_waitlist_joined_email_goes_to_patient_only():
     assert notify.roles_for("WaitlistJoined", {}) == ["patient"]
     detail = {"patient_id": 7, "slot_id": "2#4#3#2026-12-21T11:00:00+05:30", "joined_at": "2026-11-30T10:00:00"}
     assert notify.reference_for("WaitlistJoined", detail).startswith("waitlist-7-")
-    subject, text, _ = email_templates.build_email("patient", "WaitlistJoined", detail, {"first_name": "A"}, {})
+    subject, text = email_templates.build_email("patient", "WaitlistJoined", detail, {"first_name": "A"}, {})
     assert "Added to the Waitlist" in subject and "Monday, 21 December 2026" in text
-
-
-def test_sender_and_smtp_from_cloudformation_configuration(monkeypatch):
-    class FakeSecrets:
-        def get_secret_value(self, SecretId):
-            assert SecretId == "arn:secret"
-            return {"SecretString": json.dumps({"username": "AKIAEXAMPLE", "password": "p/w+1"})}
-
-    monkeypatch.setattr(notify, "EMAIL_FROM_ADDRESS", "no-reply@medislot.example")
-    monkeypatch.setattr(notify, "SMTP_CREDENTIALS_SECRET_ARN", "arn:secret")
-    monkeypatch.setattr(notify, "_secrets", FakeSecrets())
-    monkeypatch.setattr(notify, "_email_from", None)
-    monkeypatch.setattr(notify, "_smtp_credentials", None)
-    monkeypatch.setattr(notify, "_config_error", None)
-
-    class NoSSM:
-        def get_parameter(self, **kwargs):
-            raise AssertionError("SSM must not be used when CloudFormation config is present")
-    monkeypatch.setattr(notify, "_ssm", NoSSM())
-    assert notify._sender_address() == "no-reply@medislot.example"
-    assert notify._smtp_authentication() == ("AKIAEXAMPLE", "p/w+1")
 
 
 def test_reminder_window_uses_ist_not_database_clock(monkeypatch):

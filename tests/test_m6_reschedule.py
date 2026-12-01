@@ -52,6 +52,14 @@ class FakeCursor:
         elif sql_norm.startswith("SELECT slot_id, reschedule_count, status FROM appointments"):
             row = self.db.rows.get(params[0])
             self.result = dict(row) if row else None
+        elif sql_norm.startswith("SELECT patient_id FROM patients"):
+            self.result = {"patient_id": params[0]}
+        elif "a.start_at_ist < %s AND a.end_at_ist > %s" in sql_norm:
+            patient_id, end, start, exclude_id = params
+            self.result = next((dict(r) for r in self.db.rows.values()
+                                if r["patient_id"] == patient_id and r["status"] in ("CONFIRMED", "BOOKED")
+                                and r["start_at_ist"] < end and r["end_at_ist"] > start
+                                and r["appointment_id"] != exclude_id), None)
         elif sql_norm.startswith("UPDATE appointments"):
             if self.db.fail_commit:
                 self.db.fail_commit = False
@@ -371,3 +379,43 @@ def test_booking_history_exposes_reschedule_count_and_patient_ui_displays_it():
     assert "p.reschedule_count|default(0)|int > 0" in doctor_template
     assert "a.reschedule_count|default(0)|int > 0" in doctor_template
 
+
+
+# TARGET_START truncated to whole seconds, exactly as the saga parses it.
+TARGET_AT = datetime.fromisoformat(iso(TARGET_START)).replace(tzinfo=None)
+
+
+def _other_doctor_appointment(start, minutes=60, appointment_id=2, patient_id=7):
+    return {
+        "appointment_id": appointment_id, "patient_id": patient_id, "doctor_id": 99,
+        "hospital_id": 8, "consultation_type_id": 3, "slot_id": "99#8#3#x",
+        "start_at_ist": start, "end_at_ist": start + timedelta(minutes=minutes),
+        "status": "CONFIRMED", "reschedule_count": 0, "consultation_fee": "500.00",
+    }
+
+
+def test_reschedule_into_time_overlapping_another_doctor_is_rejected_before_claiming(world):
+    # Patient already sees another doctor 15 minutes into the target slot.
+    world["db"].rows[2] = _other_doctor_appointment(TARGET_AT - timedelta(minutes=15))
+    with pytest.raises(rs.RescheduleRejected) as error:
+        rs.validate({"patient_id": 7, "appointment_id": 1, "target_slot_time": iso(TARGET_START)})
+    assert error.value.status_code == 409
+    assert "overlaps" in str(error.value)
+    assert counts(world) == (1, 0), "no seat may be claimed for a rejected reschedule"
+
+
+def test_reschedule_back_to_back_with_another_appointment_is_allowed(world):
+    # Other appointment ends exactly when the target slot starts: not an overlap.
+    world["db"].rows[2] = _other_doctor_appointment(TARGET_AT - timedelta(minutes=60))
+    assert run_saga(world) == "RESCHEDULED"
+
+
+def test_overlap_created_after_validation_is_caught_at_commit(world):
+    record = rs.validate({"patient_id": 7, "appointment_id": 1, "target_slot_time": iso(TARGET_START)})
+    rs.claim_target(record)
+    rs.release_original(record)
+    # A concurrent booking for the same patient lands before the commit step.
+    world["db"].rows[2] = _other_doctor_appointment(TARGET_AT + timedelta(minutes=10))
+    with pytest.raises(rs.RescheduleRejected):
+        rs.commit_appointment(record)
+    assert world["db"].rows[1]["slot_id"] == ORIGINAL_SLOT_ID

@@ -235,3 +235,54 @@ def test_slot_booked_by_me_shows_booking_not_join_waitlist(client, monkeypatch):
     assert "Your booking" in html and "You have booked this slot" in html
     assert html.count("Join waitlist</button>") == 1, "only the slot booked by someone else offers the waitlist"
     assert f'value="{mine}"' not in html.split("Join waitlist</button>")[0].rsplit("<form", 1)[-1]
+
+
+def _doctor_login(client):
+    client.post("/doctor/login", data={"email": "doctor@example.com", "password": "StrongPassword123!"})
+
+
+def _type_form(**overrides):
+    form = {"type_name": "15 Minutes", "duration_minutes": "15", "consultation_fee": "500",
+            "capacity": "1", "description": "", "is_active": "on"}
+    form.update(overrides)
+    return form
+
+
+def test_consultation_type_capacity_field_is_always_rendered_and_editable(client):
+    _doctor_login(client)
+    html = client.get("/doctor/consultation-types").get_data(as_text=True)
+    field = html[html.index('id="type-capacity"') - 120:html.index('id="type-capacity"') + 120]
+    assert 'name="capacity"' in field
+    assert "disabled" not in field and "hidden" not in field
+    assert 'id="capacity-hint"' in html
+
+
+def test_health_camp_name_is_matched_case_insensitively(client, monkeypatch):
+    import app.blueprints.doctor as doctor_bp
+    posted = []
+    _doctor_login(client)
+    monkeypatch.setattr(doctor_bp, "post", lambda path, body, **k: posted.append(body) or {})
+    client.post("/doctor/consultation-types",
+                data=_type_form(type_name="  health camp   session ", duration_minutes="60", capacity="6"))
+    assert posted and posted[0]["capacity"] == 6
+
+
+def test_capacity_above_one_for_regular_type_is_reported_not_silently_reset(client, monkeypatch):
+    import app.blueprints.doctor as doctor_bp
+    posted = []
+    _doctor_login(client)
+    monkeypatch.setattr(doctor_bp, "post", lambda path, body, **k: posted.append(body) or {})
+    response = client.post("/doctor/consultation-types",
+                           data=_type_form(type_name="health camp", capacity="5"), follow_redirects=True)
+    assert posted == [], "the type must not be saved with a silently changed capacity"
+    assert "only allowed for the type named" in response.get_data(as_text=True)
+
+
+def test_static_assets_are_cache_busted_by_content_hash(client):
+    """nginx caches /static/ for 7 days; a changed app.js must get a new URL."""
+    import re
+    html = client.get("/").get_data(as_text=True)
+    js = re.search(r'src="(/static/js/app\.js\?v=([0-9a-f]{12}))"', html)
+    css = re.search(r'href="(/static/css/app\.css\?v=([0-9a-f]{12}))"', html)
+    assert js and css, "asset URLs must carry a ?v=<hash> version"
+    assert client.get(js.group(1)).status_code == 200

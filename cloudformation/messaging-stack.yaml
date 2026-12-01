@@ -13,7 +13,7 @@ Parameters:
 Resources:
 
   # =========================================================
-  # SNS notification fan-out required by the capstone; optional SES is disabled by default
+  # SNS notification fan-out required by the capstone (email via filtered SNS subscriptions)
   # =========================================================
 
   PatientNotificationsTopic:

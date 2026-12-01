@@ -192,16 +192,6 @@ Resources:
       SourceSecurityGroupId: !Ref EC2SecurityGroup
       Description: HTTPS from dashboard EC2 to VPC endpoints
 
-  EndpointIngressSesSmtpFromLambda:
-    Type: AWS::EC2::SecurityGroupIngress
-    Properties:
-      GroupId: !Ref EndpointSecurityGroup
-      IpProtocol: tcp
-      FromPort: 587
-      ToPort: 587
-      SourceSecurityGroupId: !Ref LambdaSecurityGroup
-      Description: STARTTLS SMTP from notification Lambdas to the SES SMTP VPC endpoint
-
   # 12. S3 gateway endpoint
   S3Endpoint:
     Type: AWS::EC2::VPCEndpoint
@@ -328,20 +318,6 @@ Resources:
     Properties:
       VpcId: !Ref MediSlotVPC
       ServiceName: !Sub com.amazonaws.${AWS::Region}.sns
-      VpcEndpointType: Interface
-      PrivateDnsEnabled: true
-      SubnetIds:
-        - !Ref PrivateSubnetA
-        - !Ref PrivateSubnetB
-      SecurityGroupIds:
-        - !Ref EndpointSecurityGroup
-
-  # SES SMTP PrivateLink endpoint: notification Lambdas have no NAT/internet route.
-  SesSmtpEndpoint:
-    Type: AWS::EC2::VPCEndpoint
-    Properties:
-      VpcId: !Ref MediSlotVPC
-      ServiceName: !Sub com.amazonaws.${AWS::Region}.email-smtp
       VpcEndpointType: Interface
       PrivateDnsEnabled: true
       SubnetIds:

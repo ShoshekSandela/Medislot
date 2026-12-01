@@ -1,15 +1,14 @@
 """Formal, plain-language email content for MediSlot notifications.
 
 Pure functions only (no AWS or database access) so every template can be unit
-tested. ``build_email`` returns ``(subject, text_body, html_body)``.
+tested. ``build_email`` returns ``(subject, text_body)``; Amazon SNS email
+subscriptions deliver plain text.
 """
 
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
-from html import escape
 
 BRAND = "MediSlot"
-ACCENT = "#0f766e"
 
 
 # ---------------------------------------------------------------------------
@@ -256,52 +255,8 @@ def _render_text(greeting, paragraphs, rows):
     return "\n".join(lines)
 
 
-def _render_html(heading, greeting, paragraphs, rows):
-    paragraph_html = "".join(
-        f'<p style="margin:0 0 14px;font-size:15px;line-height:22px;color:#1f2937;">{escape(p)}</p>'
-        for p in paragraphs
-    )
-    rows_html = ""
-    if rows:
-        cells = "".join(
-            '<tr>'
-            f'<td style="padding:9px 12px;border-top:1px solid #e5e7eb;font-size:14px;color:#6b7280;width:38%;vertical-align:top;">{escape(label)}</td>'
-            f'<td style="padding:9px 12px;border-top:1px solid #e5e7eb;font-size:14px;color:#111827;font-weight:600;vertical-align:top;">{escape(value)}</td>'
-            '</tr>'
-            for label, value in rows
-        )
-        rows_html = (
-            '<p style="margin:22px 0 8px;font-size:13px;font-weight:700;letter-spacing:.04em;'
-            'text-transform:uppercase;color:#374151;">Appointment details</p>'
-            '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
-            'style="border-collapse:collapse;border:1px solid #e5e7eb;border-radius:6px;">'
-            f'{cells}</table>'
-        )
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{escape(heading)}</title></head>
-<body style="margin:0;padding:0;background:#f3f4f6;font-family:Arial,Helvetica,sans-serif;">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f3f4f6;padding:24px 12px;">
-<tr><td align="center">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;background:#ffffff;border:1px solid #e5e7eb;border-radius:8px;">
-<tr><td style="background:{ACCENT};padding:18px 28px;border-radius:8px 8px 0 0;font-size:20px;font-weight:700;color:#ffffff;">{BRAND}</td></tr>
-<tr><td style="padding:28px;">
-<h1 style="margin:0 0 18px;font-size:20px;line-height:28px;color:#111827;">{escape(heading)}</h1>
-<p style="margin:0 0 14px;font-size:15px;line-height:22px;color:#1f2937;">{escape(greeting)}</p>
-{paragraph_html}{rows_html}
-<p style="margin:22px 0 0;font-size:15px;line-height:22px;color:#1f2937;">Please sign in to MediSlot to view or manage your appointments.</p>
-<p style="margin:22px 0 0;font-size:15px;line-height:22px;color:#1f2937;">Regards,<br>The MediSlot Team</p>
-</td></tr>
-<tr><td style="padding:16px 28px;border-top:1px solid #e5e7eb;font-size:12px;line-height:18px;color:#6b7280;">This is an automated message. Please do not reply to this email.</td></tr>
-</table>
-</td></tr>
-</table>
-</body>
-</html>"""
-
-
 def build_email(role, event_type, detail, recipient, summary=None):
-    """Return (subject, text_body, html_body) for one recipient."""
+    """Return (subject, text_body) for one recipient."""
     summary = dict(summary or {})
     # Event payload times describe this specific change (e.g. the new time of a
     # reschedule), so they take precedence over the current database row.
@@ -313,7 +268,7 @@ def build_email(role, event_type, detail, recipient, summary=None):
     if not summary.get("start_at_ist") and detail.get("slot_time"):
         summary["start_at_ist"] = detail["slot_time"]
 
-    subject_title, heading, paragraphs = _message(role, event_type, detail, summary)
+    subject_title, _heading, paragraphs = _message(role, event_type, detail, summary)
     rows = _details(role, event_type, detail, summary)
 
     first = str(recipient.get("first_name") or "").strip()
@@ -328,4 +283,4 @@ def build_email(role, event_type, detail, recipient, summary=None):
     if date_text and event_type not in {"WaitlistOfferExpired"}:
         subject = f"{subject} – {_parse_datetime(summary['start_at_ist']).strftime('%d %b %Y')}"
 
-    return subject, _render_text(greeting, paragraphs, rows), _render_html(heading, greeting, paragraphs, rows)
+    return subject, _render_text(greeting, paragraphs, rows)

@@ -828,3 +828,165 @@ def test_env_override_cannot_raise_active_limit_above_three(monkeypatch):
     finally:
         monkeypatch.delenv("MAX_ACTIVE_APPOINTMENTS_PER_PATIENT")
         importlib.reload(appointment)
+
+
+# ---------------------------------------------------------------------------
+# A patient may not hold overlapping appointments, even with different doctors
+# ---------------------------------------------------------------------------
+
+class PatientOverlapCursor:
+    """Evaluates the booking SQL against an in-memory appointments list."""
+
+    def __init__(self, db):
+        self.db = db
+        self.result = None
+        self.lastrowid = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, params=()):
+        sql_norm = " ".join(sql.split())
+        self.db.statements.append(sql_norm)
+        if sql_norm.startswith("SELECT patient_id, account_status FROM patients"):
+            self.result = {"patient_id": params[0], "account_status": "ACTIVE"}
+        elif sql_norm.startswith("SELECT d.profile_status"):
+            self.result = {"profile_status": "ACTIVE", "hospital_active": 1, "consultation_active": 1}
+        elif sql_norm.startswith("SELECT doctor_id FROM doctors"):
+            self.result = {"doctor_id": params[0]}
+        elif sql_norm.startswith("SELECT appointment_id FROM appointments WHERE doctor_id"):
+            doctor_id, end, start = params
+            self.result = self._first(lambda a: a["doctor_id"] == doctor_id
+                                      and a["start_at_ist"] < end and a["end_at_ist"] > start)
+        elif "AS active_count" in sql_norm:
+            self.result = {"active_count": 0}
+        elif "AS doctor_active_count" in sql_norm:
+            self.result = {"doctor_active_count": 0}
+        elif sql_norm.startswith("SELECT appointment_id FROM appointments WHERE patient_id = %s AND slot_id"):
+            patient_id, slot_id = params
+            self.result = self._first(lambda a: a["patient_id"] == patient_id and a["slot_id"] == slot_id)
+        elif "a.start_at_ist < %s AND a.end_at_ist > %s" in sql_norm:
+            patient_id, end, start, exclude_id = params
+            self.result = self._first(lambda a: a["patient_id"] == patient_id
+                                      and a["start_at_ist"] < end and a["end_at_ist"] > start
+                                      and a["appointment_id"] != exclude_id)
+        elif sql_norm.startswith("SELECT consultation_fee FROM consultation_types"):
+            self.result = {"consultation_fee": "500.00"}
+        elif sql_norm.startswith("INSERT INTO appointments"):
+            self.lastrowid = 900
+            self.db.inserted.append(params)
+        else:
+            raise AssertionError("unexpected SQL: " + sql_norm)
+
+    def _first(self, predicate):
+        return next((dict(a) for a in self.db.appointments
+                     if a["status"] in ("CONFIRMED", "BOOKED") and predicate(a)), None)
+
+    def fetchone(self):
+        return self.result
+
+
+class PatientOverlapDB:
+    def __init__(self, appointments):
+        self.appointments = appointments
+        self.statements = []
+        self.inserted = []
+        self.commits = 0
+
+    def connect(self):
+        db = self
+
+        class Connection:
+            def cursor(self):
+                return PatientOverlapCursor(db)
+
+            def commit(self):
+                db.commits += 1
+
+            def rollback(self):
+                pass
+
+            def close(self):
+                pass
+
+        return Connection()
+
+
+def _existing(start_hm, end_hm, status="CONFIRMED", doctor_id=99):
+    day = datetime(2099, 12, 1)
+    h1, m1 = start_hm
+    h2, m2 = end_hm
+    return {"appointment_id": 1, "patient_id": 10, "doctor_id": doctor_id,
+            "slot_id": f"{doctor_id}#7#3#existing", "status": status,
+            "doctor_first_name": "Asha", "doctor_last_name": "Rao",
+            "start_at_ist": day.replace(hour=h1, minute=m1), "end_at_ist": day.replace(hour=h2, minute=m2)}
+
+
+def _book_with(monkeypatch, db, start, end, released=None):
+    import json as _json
+    released = [] if released is None else released
+    slot = {"slotId": f"42#7#3#{start}", "endTime": end, "hospitalId": "7", "consultationTypeId": "3"}
+    monkeypatch.setattr(appointment, "start_idempotency", lambda *a, **k: None)
+    monkeypatch.setattr(appointment, "remove_idempotency", lambda *a, **k: None)
+    monkeypatch.setattr(appointment, "complete_idempotency", lambda *a, **k: None)
+    monkeypatch.setattr(appointment, "publish_event", lambda *a, **k: True)
+    monkeypatch.setattr(appointment, "emit_metric", lambda *a, **k: None)
+    monkeypatch.setattr(appointment, "get_slot", lambda *a, **k: slot)
+    monkeypatch.setattr(appointment, "reserve_slot", lambda *a, **k: (slot, 0))
+    monkeypatch.setattr(appointment, "release_reserved_seat", lambda *a, **k: released.append(a))
+    monkeypatch.setattr(appointment, "connect_db", db.connect)
+    event = {"headers": {"Idempotency-Key": f"overlap-{start}"},
+             "body": _json.dumps({"doctor_id": 42, "slot_time": start})}
+    return appointment.book_appointment(event, 10, "req-overlap"), released
+
+
+def test_patient_cannot_book_overlapping_slot_with_another_doctor(monkeypatch, quiet_aws):
+    # Patient holds 09:00-10:00 with Dr. Rao; now tries 09:30-10:00 with doctor 42.
+    db = PatientOverlapDB([_existing((9, 0), (10, 0))])
+    with pytest.raises(appointment.ApiError) as error:
+        _book_with(monkeypatch, db, "2099-12-01T09:30:00+05:30", "2099-12-01T10:00:00+05:30")
+    assert error.value.status_code == 409
+    assert "overlaps" in error.value.message
+    assert "Dr. Asha Rao" in error.value.message and "9:00 AM to 10:00 AM" in error.value.message
+    assert db.inserted == [] and db.commits == 0
+
+
+def test_overlap_rejection_releases_the_reserved_seat(monkeypatch, quiet_aws):
+    db = PatientOverlapDB([_existing((9, 0), (10, 0))])
+    released = []
+    with pytest.raises(appointment.ApiError):
+        _book_with(monkeypatch, db, "2099-12-01T08:30:00+05:30", "2099-12-01T09:15:00+05:30", released)
+    # The DynamoDB seat claimed before the RDS check must be handed back.
+    assert len(released) == 1
+
+
+@pytest.mark.parametrize("start,end", [
+    ("2099-12-01T09:15:00+05:30", "2099-12-01T09:45:00+05:30"),  # inside the existing one
+    ("2099-12-01T08:30:00+05:30", "2099-12-01T10:30:00+05:30"),  # wraps the existing one
+    ("2099-12-01T08:30:00+05:30", "2099-12-01T09:01:00+05:30"),  # overlaps its start
+])
+def test_every_kind_of_overlap_is_blocked(monkeypatch, quiet_aws, start, end):
+    db = PatientOverlapDB([_existing((9, 0), (10, 0))])
+    with pytest.raises(appointment.ApiError) as error:
+        _book_with(monkeypatch, db, start, end)
+    assert error.value.status_code == 409
+
+
+@pytest.mark.parametrize("start,end", [
+    ("2099-12-01T10:00:00+05:30", "2099-12-01T10:30:00+05:30"),  # starts as the other ends
+    ("2099-12-01T08:30:00+05:30", "2099-12-01T09:00:00+05:30"),  # ends as the other starts
+])
+def test_back_to_back_appointments_are_allowed(monkeypatch, quiet_aws, start, end):
+    db = PatientOverlapDB([_existing((9, 0), (10, 0))])
+    result, released = _book_with(monkeypatch, db, start, end)
+    assert result["statusCode"] == 201
+    assert released == [] and db.commits == 1
+
+
+def test_cancelled_appointment_does_not_block_the_time(monkeypatch, quiet_aws):
+    db = PatientOverlapDB([_existing((9, 0), (10, 0), status="CANCELLED_BY_PATIENT")])
+    result, _ = _book_with(monkeypatch, db, "2099-12-01T09:30:00+05:30", "2099-12-01T10:00:00+05:30")
+    assert result["statusCode"] == 201

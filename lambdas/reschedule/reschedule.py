@@ -101,6 +101,20 @@ def validate(state):
         raise RescheduleRejected(409, "The target slot is unavailable")
     _, target_end = appt.normalise_slot_time(target.get("endTime"))
 
+    # Fail fast, before any seat is claimed, if the new time would overlap
+    # another of this patient's appointments (any doctor). commit_appointment
+    # repeats the check under the patient row lock to close the race window.
+    connection = appt.connect_db()
+    try:
+        with connection.cursor() as cursor:
+            overlap = appt.find_patient_overlap(
+                cursor, patient_id, target_start, target_end, exclude_appointment_id=appointment_id
+            )
+    finally:
+        connection.close()
+    if overlap:
+        raise RescheduleRejected(409, appt.patient_overlap_message(overlap))
+
     return {
         "appointment_id": appointment_id,
         "patient_id": patient_id,
@@ -137,6 +151,12 @@ def commit_appointment(record):
     connection = appt.connect_db()
     try:
         with connection.cursor() as cursor:
+            # Lock the patient first (same order as booking) so a concurrent
+            # booking cannot slip an overlapping appointment in.
+            cursor.execute(
+                "SELECT patient_id FROM patients WHERE patient_id = %s FOR UPDATE",
+                (int(record["patient_id"]),),
+            )
             cursor.execute(
                 "SELECT slot_id, reschedule_count, status FROM appointments WHERE appointment_id = %s FOR UPDATE",
                 (appointment_id,),
@@ -153,6 +173,13 @@ def commit_appointment(record):
                 raise RescheduleRejected(409, "The appointment changed during rescheduling")
             if int(row["reschedule_count"]) >= MAX_RESCHEDULES_PER_APPOINTMENT:
                 raise RescheduleRejected(409, RESCHEDULE_LIMIT_MESSAGE)
+            overlap = appt.find_patient_overlap(
+                cursor, record["patient_id"],
+                datetime.fromisoformat(record["target_start"]), datetime.fromisoformat(record["target_end"]),
+                exclude_appointment_id=appointment_id,
+            )
+            if overlap:
+                raise RescheduleRejected(409, appt.patient_overlap_message(overlap))
             cursor.execute(
                 """UPDATE appointments
                    SET slot_id = %s, hospital_id = %s, start_at_ist = %s, end_at_ist = %s,

@@ -1035,7 +1035,8 @@ def consultation_types():
 
         name = f.get("type_name", "").strip()
 
-        camp = name == "Health Camp Session"
+        # Same rule as the doctor Lambda: case-insensitive, whitespace-normalised.
+        camp = " ".join(name.split()).lower() == "health camp session"
 
 
 
@@ -1070,9 +1071,12 @@ def consultation_types():
 
 
 
-            if not camp:
+            if not camp and capacity != 1:
 
-                capacity = 1
+                raise ValueError(
+                    "Capacity above 1 is only allowed for the type named "
+                    "\"Health Camp Session\". Rename the type or set capacity to 1."
+                )
 
 
 

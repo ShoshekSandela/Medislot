@@ -506,6 +506,62 @@ def appointment_slot_time(appointment_row):
     return slot_time
 
 
+PATIENT_OVERLAP_SQL = """
+    SELECT a.appointment_id, a.start_at_ist, a.end_at_ist,
+           d.first_name AS doctor_first_name, d.last_name AS doctor_last_name
+      FROM appointments a
+      LEFT JOIN doctors d ON d.doctor_id = a.doctor_id
+     WHERE a.patient_id = %s
+       AND a.status IN ('CONFIRMED', 'BOOKED')
+       AND a.start_at_ist < %s
+       AND a.end_at_ist > %s
+       AND a.appointment_id <> %s
+     ORDER BY a.start_at_ist
+     LIMIT 1
+"""
+
+
+def _format_ist_time(value):
+    return value.strftime("%I:%M %p").lstrip("0")
+
+
+def patient_overlap_message(row):
+    start, end = row["start_at_ist"], row["end_at_ist"]
+    doctor = " ".join(
+        part for part in (row.get("doctor_first_name"), row.get("doctor_last_name")) if part
+    )
+    with_doctor = f" with Dr. {doctor}" if doctor else ""
+    return (
+        f"You already have an appointment{with_doctor} on {start.strftime('%d %b %Y')} "
+        f"from {_format_ist_time(start)} to {_format_ist_time(end)} (IST) that overlaps "
+        "the selected time. Please choose a slot that does not overlap, or cancel the "
+        "existing appointment first."
+    )
+
+
+def find_patient_overlap(cursor, patient_id, start, end, exclude_appointment_id=None):
+    """Return the patient's active appointment overlapping [start, end), if any.
+
+    A patient cannot be in two places at once, so this spans ALL doctors.
+    Half-open intervals keep back-to-back bookings legal: 09:00-10:00 and
+    10:00-10:30 do not overlap. Callers must hold the patient row lock
+    (SELECT ... FROM patients ... FOR UPDATE) so that two concurrent bookings
+    for the same patient cannot both pass this check.
+    """
+    cursor.execute(
+        PATIENT_OVERLAP_SQL,
+        (int(patient_id), end, start, int(exclude_appointment_id or 0)),
+    )
+    return cursor.fetchone()
+
+
+def ensure_no_patient_overlap(cursor, patient_id, start, end, exclude_appointment_id=None):
+    row = find_patient_overlap(cursor, patient_id, start, end, exclude_appointment_id)
+    if row:
+        emit_metric("PatientOverlapRejected", 1)
+        raise ApiError(409, patient_overlap_message(row))
+
+
 def request_hash(patient_id, doctor_id, slot_time):
     value = f"{patient_id}|{doctor_id}|{slot_time}"
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
@@ -753,6 +809,11 @@ def book_appointment(event, patient_id, request_id):
                 )
                 if cursor.fetchone():
                     raise ApiError(409, "You already have an active booking for this slot")
+
+                # A patient may not hold two appointments whose times overlap,
+                # even with different doctors. The patient row lock taken above
+                # serializes this patient's bookings, so the check is race-free.
+                ensure_no_patient_overlap(cursor, patient_id, mysql_start, mysql_end)
 
                 # RDS is the source of truth for consultation pricing.
                 # DynamoDB slot fee is a cached value and may be stale.

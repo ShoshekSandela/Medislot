@@ -4,21 +4,14 @@ Input: SQS batch whose bodies are EventBridge event envelopes. Each event is
 mapped to recipients, and each recipient receives a formatted email through
 Amazon SNS (filtered per-person email subscriptions, see
 lambdas/common/sns_email.py). DispatchLog protects against duplicate delivery.
-
-The optional Amazon SES path below is kept but disabled by default
-(EMAIL_NOTIFICATIONS_ENABLED=false).
 """
 
 import json
 import logging
 import os
-import smtplib
-import ssl
 import time
-from email.message import EmailMessage
 
 import boto3
-from botocore.exceptions import ClientError
 
 from lambdas.appointment import appointment as appt
 from lambdas.common import repos, sns_email
@@ -31,65 +24,10 @@ REGION = appt.REGION
 DISPATCH_TABLE_NAME = os.environ.get("DISPATCH_LOG_TABLE_NAME", "medislot-dev-dispatch-log")
 PATIENT_TOPIC_ARN = os.environ.get("PATIENT_TOPIC_ARN", "")
 DOCTOR_TOPIC_ARN = os.environ.get("DOCTOR_TOPIC_ARN", "")
-EMAIL_FROM_PARAMETER = os.environ.get("EMAIL_FROM_PARAMETER", f"/medislot/{os.environ.get('ENVIRONMENT', 'dev')}/notifications/from-email")
-SMTP_CREDENTIALS_PARAMETER = os.environ.get("SMTP_CREDENTIALS_PARAMETER", f"/medislot/{os.environ.get('ENVIRONMENT', 'dev')}/notifications/ses-smtp")
-# Preferred configuration (set by CloudFormation from GitHub secrets):
-EMAIL_FROM_ADDRESS = os.environ.get("EMAIL_FROM_ADDRESS", "").strip()
-SMTP_CREDENTIALS_SECRET_ARN = os.environ.get("SMTP_CREDENTIALS_SECRET_ARN", "").strip()
-SMTP_HOST = f"email-smtp.{REGION}.amazonaws.com"
-SMTP_PORT = 587
-EMAIL_NOTIFICATIONS_ENABLED = os.environ.get("EMAIL_NOTIFICATIONS_ENABLED", "false").strip().lower() == "true"
 DISPATCH_TTL_SECONDS = 7 * 24 * 60 * 60
-# After a configuration error, wait this long before reading SSM again so a
-# batch of messages does not hammer SSM while email is not configured.
-CONFIG_RECHECK_SECONDS = 300
 
 _log = None
 _sns = None
-_ssm = None
-_email_from = None
-_smtp_credentials = None
-_secrets = None
-_config_error = None
-_config_error_until = 0
-
-
-class NonRetryableEmailError(RuntimeError):
-    """An email failure that an SQS retry cannot fix."""
-
-
-class EmailConfigurationError(NonRetryableEmailError):
-    """Email delivery is not configured (missing/invalid SSM parameters).
-
-    Retrying the SQS message cannot succeed until an operator fixes the
-    configuration, so the dispatcher skips the email (SNS is still delivered)
-    instead of returning the record for retry and filling the logs with
-    tracebacks every visibility timeout.
-    """
-
-
-def _setup_hint():
-    return (
-        "Add SES_SENDER_EMAIL, SES_SMTP_USERNAME and SES_SMTP_PASSWORD to the GitHub "
-        "repository secrets and redeploy, or run "
-        f"AWS_REGION={REGION} ENVIRONMENT={os.environ.get('ENVIRONMENT', 'dev')} "
-        "bash scripts/setup-email-notifications.sh (same AWS account and region as this Lambda)."
-    )
-
-
-def _remember_config_error(error):
-    global _config_error, _config_error_until
-    _config_error = error
-    _config_error_until = time.time() + CONFIG_RECHECK_SECONDS
-    return error
-
-
-def _raise_cached_config_error():
-    global _config_error
-    if _config_error is not None:
-        if time.time() < _config_error_until:
-            raise _config_error
-        _config_error = None
 
 
 def roles_for(detail_type, detail):
@@ -127,80 +65,38 @@ def _topic_for(role):
     return PATIENT_TOPIC_ARN if role == "patient" else DOCTOR_TOPIC_ARN
 
 
-def dispatch(detail_type, detail, *, dispatch_log=None, publish=None, send_email=None, now_epoch=None):
-    """Deliver SNS and email independently so email retries never duplicate SNS.
+def dispatch(detail_type, detail, *, dispatch_log=None, publish=None, now_epoch=None):
+    """Publish one SNS email notification per recipient, exactly once.
 
-    SNS retains the original dispatch id for backward compatibility with existing
-    dispatch-log entries. Email has its own idempotency key. If SES fails after
-    SNS succeeds, only the email claim is released and the SQS record is retried.
-    Failures that a retry cannot fix (missing SSM configuration, rejected SMTP
-    credentials, SES permanent rejections) are logged once as a warning and
-    skipped so the record is not retried until it reaches the DLQ.
+    Each recipient has its own dispatch-log claim, so an SQS retry after a
+    partial failure only re-sends to the recipients that were not delivered.
     """
     dispatch_log = dispatch_log or get_log()
     publish = publish or _sns_publish
-    send_email = send_email or _send_email
     now_epoch = now_epoch or int(time.time())
     sns_sent = 0
 
     for role in roles_for(detail_type, detail):
-        base_id = (
+        dispatch_id = (
             f"{reference_for(detail_type, detail)}#{detail_type.upper()}#"
             f"{interval_for(detail_type, detail)}#{role}"
         )
-
-        # Required SNS notification. Preserve the historical key so deployments
-        # do not resend notifications already marked SENT by older code.
-        if dispatch_log.claim(base_id, now_epoch, now_epoch + DISPATCH_TTL_SECONDS):
-            try:
-                publish(
-                    _topic_for(role),
-                    {"event": detail_type, "role": role, "detail": detail},
-                    detail_type,
-                )
-                dispatch_log.mark_sent(base_id)
-                sns_sent += 1
-            except Exception:
-                release = getattr(dispatch_log, "release_claim", None)
-                if release:
-                    release(base_id)
-                raise
-        else:
-            logger.info("SNS notification already dispatched dispatch_id=%s", base_id)
-
-        # Email has a separate claim. A failed email is retried from SQS without
-        # republishing the SNS notification that was already delivered.
-        if EMAIL_NOTIFICATIONS_ENABLED:
-            email_id = f"{base_id}#EMAIL"
-            if dispatch_log.claim(email_id, now_epoch, now_epoch + DISPATCH_TTL_SECONDS):
-                try:
-                    send_email(role, detail_type, detail)
-                    dispatch_log.mark_sent(email_id)
-                except NonRetryableEmailError as error:
-                    release = getattr(dispatch_log, "release_claim", None)
-                    if release:
-                        release(email_id)
-                    logger.warning(
-                        "Email skipped (not retried): %s "
-                        "role=%s event=%s dispatch_id=%s",
-                        error, role, detail_type, email_id,
-                    )
-                    try:
-                        appt.emit_metric("EmailDeliverySkipped", 1)
-                    except Exception:  # metrics must never block notifications
-                        logger.debug("EmailDeliverySkipped metric failed", exc_info=True)
-                except Exception:
-                    release = getattr(dispatch_log, "release_claim", None)
-                    if release:
-                        release(email_id)
-                    logger.exception(
-                        "Email delivery failed; SQS retry will retry email only "
-                        "role=%s event=%s dispatch_id=%s",
-                        role, detail_type, email_id,
-                    )
-                    raise
-            else:
-                logger.info("Email notification already dispatched dispatch_id=%s", email_id)
+        if not dispatch_log.claim(dispatch_id, now_epoch, now_epoch + DISPATCH_TTL_SECONDS):
+            logger.info("SNS notification already dispatched dispatch_id=%s", dispatch_id)
+            continue
+        try:
+            publish(
+                _topic_for(role),
+                {"event": detail_type, "role": role, "detail": detail},
+                detail_type,
+            )
+            dispatch_log.mark_sent(dispatch_id)
+            sns_sent += 1
+        except Exception:
+            release = getattr(dispatch_log, "release_claim", None)
+            if release:
+                release(dispatch_id)
+            raise
 
     if sns_sent:
         appt.emit_metric("NotificationsDispatched", sns_sent)
@@ -224,7 +120,7 @@ def _sns_publish(topic_arn, message, event_type):
     recipient, summary = _email_context(role, detail)
     email = sns_email.normalise_email(recipient["email"])
     sns_email.ensure_subscription(_sns, topic_arn, email, dispatch_log=get_log(), now_epoch=int(time.time()))
-    subject, text_body, _ = _email_content(role, event_type, detail, recipient, summary)
+    subject, text_body = _email_content(role, event_type, detail, recipient, summary)
     _sns.publish(
         TopicArn=topic_arn,
         Subject=sns_email.sns_subject(subject),
@@ -236,37 +132,6 @@ def _sns_publish(topic_arn, message, event_type):
         },
     )
     logger.info("SNS email notification published role=%s event=%s recipient=%s", role, event_type, email)
-
-
-def _sender_address():
-    global _email_from, _ssm
-    if _email_from:
-        return _email_from
-    if EMAIL_FROM_ADDRESS:
-        if "@" not in EMAIL_FROM_ADDRESS:
-            raise _remember_config_error(EmailConfigurationError(
-                f"EMAIL_FROM_ADDRESS is not an email address. {_setup_hint()}"))
-        _email_from = EMAIL_FROM_ADDRESS
-        return _email_from
-    _raise_cached_config_error()
-    if _ssm is None:
-        _ssm = boto3.client("ssm", region_name=REGION)
-    try:
-        response = _ssm.get_parameter(Name=EMAIL_FROM_PARAMETER, WithDecryption=True)
-    except ClientError as error:
-        code = error.response.get("Error", {}).get("Code")
-        if code == "ParameterNotFound":
-            raise _remember_config_error(EmailConfigurationError(
-                f"SES sender parameter is missing: {EMAIL_FROM_PARAMETER} (region {REGION}). {_setup_hint()}"
-            )) from error
-        raise
-    value = response["Parameter"]["Value"].strip()
-    if not value or "@" not in value:
-        raise _remember_config_error(EmailConfigurationError(
-            f"SES sender parameter {EMAIL_FROM_PARAMETER} is empty or not an email address. {_setup_hint()}"
-        ))
-    _email_from = value
-    return _email_from
 
 
 SUMMARY_SQL = """
@@ -325,110 +190,8 @@ def _email_context(role, detail):
 
 
 def _email_content(role, event_type, detail, recipient, summary=None):
-    """Return (subject, text_body, html_body)."""
+    """Return (subject, text_body) for the SNS email."""
     return email_templates.build_email(role, event_type, detail, recipient, summary)
-
-
-def _smtp_from_secret():
-    """Load SES SMTP credentials from the Secrets Manager secret CloudFormation created."""
-    global _secrets
-    if _secrets is None:
-        _secrets = boto3.client("secretsmanager", region_name=REGION)
-    try:
-        value = _secrets.get_secret_value(SecretId=SMTP_CREDENTIALS_SECRET_ARN)["SecretString"]
-    except ClientError as error:
-        if error.response.get("Error", {}).get("Code") == "ResourceNotFoundException":
-            raise _remember_config_error(EmailConfigurationError(
-                f"SES SMTP secret {SMTP_CREDENTIALS_SECRET_ARN} was not found. {_setup_hint()}")) from error
-        raise
-    return value, "the SES SMTP secret"
-
-
-def _smtp_authentication():
-    """Load SES SMTP credentials (Secrets Manager first, then SSM SecureString)."""
-    global _smtp_credentials, _ssm
-    if _smtp_credentials:
-        return _smtp_credentials
-    _raise_cached_config_error()
-    if SMTP_CREDENTIALS_SECRET_ARN:
-        raw, source = _smtp_from_secret()
-        return _parse_smtp_credentials(raw, source)
-    if _ssm is None:
-        _ssm = boto3.client("ssm", region_name=REGION)
-    try:
-        response = _ssm.get_parameter(Name=SMTP_CREDENTIALS_PARAMETER, WithDecryption=True)
-    except ClientError as error:
-        code = error.response.get("Error", {}).get("Code")
-        if code == "ParameterNotFound":
-            raise _remember_config_error(EmailConfigurationError(
-                f"SES SMTP credentials parameter is missing: {SMTP_CREDENTIALS_PARAMETER} "
-                f"(region {REGION}). {_setup_hint()}"
-            )) from error
-        raise
-    return _parse_smtp_credentials(response["Parameter"]["Value"], SMTP_CREDENTIALS_PARAMETER)
-
-
-def _parse_smtp_credentials(raw, source):
-    global _smtp_credentials
-    try:
-        credentials = json.loads(raw)
-        username = credentials["username"].strip()
-        password = credentials["password"].strip()
-    except (KeyError, TypeError, AttributeError, json.JSONDecodeError) as error:
-        raise _remember_config_error(EmailConfigurationError(
-            f"{source} must be JSON with username and password. {_setup_hint()}"
-        )) from error
-    if not username or not password:
-        raise _remember_config_error(EmailConfigurationError(
-            f"SES SMTP username/password in {source} are empty. {_setup_hint()}"
-        ))
-    _smtp_credentials = (username, password)
-    return _smtp_credentials
-
-
-def _send_email(role, event_type, detail):
-    # Resolve configuration first: a missing parameter fails fast without a DB call.
-    sender = _sender_address()
-    username, password = _smtp_authentication()
-    recipient, summary = _email_context(role, detail)
-    subject, text_body, html_body = _email_content(role, event_type, detail, recipient, summary)
-    message = EmailMessage()
-    message["Subject"] = subject
-    message["From"] = f"MediSlot <{sender}>"
-    message["To"] = recipient["email"]
-    message.set_content(text_body)
-    message.add_alternative(html_body, subtype="html")
-    tls_context = ssl.create_default_context()
-    try:
-        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15) as smtp:
-            smtp.ehlo()
-            smtp.starttls(context=tls_context)
-            smtp.ehlo()
-            smtp.login(username, password)
-            smtp.send_message(message)
-    except smtplib.SMTPAuthenticationError as error:
-        # Wrong SMTP credentials will not fix themselves on retry.
-        global _smtp_credentials
-        _smtp_credentials = None
-        raise _remember_config_error(EmailConfigurationError(
-            f"SES rejected the SMTP credentials in {SMTP_CREDENTIALS_PARAMETER}. "
-            f"Create new SES SMTP credentials in {REGION}. {_setup_hint()}"
-        )) from error
-    except (smtplib.SMTPSenderRefused, smtplib.SMTPRecipientsRefused, smtplib.SMTPDataError) as error:
-        smtp_code = getattr(error, "smtp_code", None)
-        if smtp_code is None and isinstance(error, smtplib.SMTPRecipientsRefused):
-            smtp_code = min((code for code, _ in error.recipients.values()), default=None)
-        if smtp_code is not None and 500 <= int(smtp_code) < 600:
-            # e.g. 554 "Email address is not verified" while SES is in the sandbox.
-            raise NonRetryableEmailError(
-                f"SES permanently rejected the message (SMTP {smtp_code}) for {recipient['email']}. "
-                f"Verify the sender identity in SES {REGION}; while SES is in the sandbox the "
-                "recipient address must be verified too. Detail: "
-                f"{getattr(error, 'smtp_error', b'')!r}"
-            ) from error
-        raise
-    logger.info("Email accepted by SES SMTP role=%s event=%s recipient=%s",
-                role, event_type, recipient["email"])
 
 
 def get_log():

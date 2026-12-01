@@ -810,9 +810,7 @@ Resources:
           DISPATCH_LOG_TABLE_NAME: !Ref DispatchLogTableName
           PATIENT_TOPIC_ARN: !Ref PatientTopicArn
           DOCTOR_TOPIC_ARN: !Ref DoctorTopicArn
-          # Emails are delivered through SNS filtered email subscriptions;
-          # the optional SES path stays disabled.
-          EMAIL_NOTIFICATIONS_ENABLED: 'false'
+          # Emails are delivered through SNS filtered email subscriptions.
       Tags:
         - Key: Project
           Value: MediSlot
@@ -845,9 +843,7 @@ Resources:
           DISPATCH_LOG_TABLE_NAME: !Ref DispatchLogTableName
           PATIENT_TOPIC_ARN: !Ref PatientTopicArn
           DOCTOR_TOPIC_ARN: !Ref DoctorTopicArn
-          # Emails are delivered through SNS filtered email subscriptions;
-          # the optional SES path stays disabled.
-          EMAIL_NOTIFICATIONS_ENABLED: 'false'
+          # Emails are delivered through SNS filtered email subscriptions.
       Tags:
         - Key: Project
           Value: MediSlot
