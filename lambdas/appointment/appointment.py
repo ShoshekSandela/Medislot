@@ -684,6 +684,36 @@ def book_appointment(event, patient_id, request_id):
                 ):
                     raise ApiError(409, "The doctor, hospital or consultation type is not active")
 
+                # Serialize bookings for the same doctor before checking time
+                # conflicts. This prevents two different patients from passing
+                # the overlap check concurrently.
+                cursor.execute(
+                    "SELECT doctor_id FROM doctors WHERE doctor_id = %s FOR UPDATE",
+                    (doctor_id,),
+                )
+                if not cursor.fetchone():
+                    raise ApiError(409, "The selected doctor is no longer available")
+
+                # Reject any overlapping active appointment for this doctor.
+                # Half-open intervals allow back-to-back appointments:
+                # 10:00-10:30 and 10:30-11:00 do not overlap.
+                cursor.execute(
+                    """SELECT appointment_id
+                       FROM appointments
+                       WHERE doctor_id = %s
+                         AND status IN ('CONFIRMED', 'BOOKED')
+                         AND start_at_ist < %s
+                         AND end_at_ist > %s
+                       LIMIT 1
+                       FOR UPDATE""",
+                    (doctor_id, mysql_end, mysql_start),
+                )
+                if cursor.fetchone():
+                    raise ApiError(
+                        409,
+                        "This doctor already has an appointment during the selected time",
+                    )
+
                 # start_at_ist is IST wall-clock time while RDS NOW() is UTC,
                 # so compare against the current IST time computed here.
                 now_ist = datetime.now(IST).replace(tzinfo=None)

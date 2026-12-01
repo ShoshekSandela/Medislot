@@ -741,6 +741,12 @@ class ActiveLimitCursor:
             self.result = {"patient_id": 10, "account_status": "ACTIVE"}
         elif sql_norm.startswith("SELECT d.profile_status"):
             self.result = {"profile_status": "ACTIVE", "hospital_active": 1, "consultation_active": 1}
+        elif sql_norm.startswith("SELECT doctor_id FROM doctors WHERE doctor_id = %s FOR UPDATE"):
+            # Booking serializes same-doctor bookings before overlap checks.
+            self.result = {"doctor_id": params[0]}
+        elif sql_norm.startswith("SELECT appointment_id FROM appointments"):
+            # This fixture has no overlapping doctor appointment.
+            self.result = None
         elif "AS active_count" in sql_norm:
             self.result = {"active_count": self.db.active_count}
         elif "AS doctor_active_count" in sql_norm:
