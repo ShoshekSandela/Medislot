@@ -858,9 +858,13 @@ class PatientOverlapCursor:
         elif sql_norm.startswith("SELECT doctor_id FROM doctors"):
             self.result = {"doctor_id": params[0]}
         elif sql_norm.startswith("SELECT appointment_id FROM appointments WHERE doctor_id"):
-            doctor_id, end, start = params
-            self.result = self._first(lambda a: a["doctor_id"] == doctor_id
+            doctor_id, end, start, slot_id = params
+            self.result = self._first(lambda a: a["doctor_id"] == doctor_id and a["slot_id"] != slot_id
                                       and a["start_at_ist"] < end and a["end_at_ist"] > start)
+        elif sql_norm.startswith("SELECT a.start_at_ist, a.end_at_ist, ct.type_name"):
+            row = next((a for a in self.db.appointments if a["appointment_id"] == params[0]), None)
+            self.result = row and {"start_at_ist": row["start_at_ist"], "end_at_ist": row["end_at_ist"],
+                                   "type_name": row.get("type_name")}
         elif "AS active_count" in sql_norm:
             self.result = {"active_count": 0}
         elif "AS doctor_active_count" in sql_norm:
@@ -990,3 +994,36 @@ def test_cancelled_appointment_does_not_block_the_time(monkeypatch, quiet_aws):
     db = PatientOverlapDB([_existing((9, 0), (10, 0), status="CANCELLED_BY_PATIENT")])
     result, _ = _book_with(monkeypatch, db, "2099-12-01T09:30:00+05:30", "2099-12-01T10:00:00+05:30")
     assert result["statusCode"] == 201
+
+
+# ---------------------------------------------------------------------------
+# Health Camp: many patients share one doctor session (one slot, capacity > 1)
+# ---------------------------------------------------------------------------
+
+def _camp_booking(patient_id, doctor_id=42, slot_id="42#7#3#2099-12-01T09:00:00+05:30"):
+    day = datetime(2099, 12, 1)
+    return {"appointment_id": 50 + patient_id, "patient_id": patient_id, "doctor_id": doctor_id,
+            "slot_id": slot_id, "status": "CONFIRMED", "doctor_first_name": "Vikram", "doctor_last_name": "Shah",
+            "start_at_ist": day.replace(hour=9), "end_at_ist": day.replace(hour=10)}
+
+
+def test_second_patient_can_join_the_same_health_camp_session(monkeypatch, quiet_aws):
+    # Another patient (id 20) already holds a seat in doctor 42's 09:00-10:00 camp.
+    db = PatientOverlapDB([_camp_booking(patient_id=20)])
+    result, _ = _book_with(monkeypatch, db, "2099-12-01T09:00:00+05:30", "2099-12-01T10:00:00+05:30")
+    assert result["statusCode"] == 201
+    assert db.commits == 1
+
+
+def test_doctor_cannot_take_a_different_overlapping_session(monkeypatch, quiet_aws):
+    # Doctor 42 is running the 09:00-10:00 camp; a separate 09:30 slot for them must be refused.
+    db = PatientOverlapDB([_camp_booking(patient_id=20)])
+    with pytest.raises(appointment.ApiError) as error:
+        _book_with(monkeypatch, db, "2099-12-01T09:30:00+05:30", "2099-12-01T10:00:00+05:30")
+    assert error.value.message.startswith("This doctor already has a different session") and "from 9:00 AM to 10:00 AM" in error.value.message
+
+
+def test_doctor_overlap_query_excludes_the_same_slot():
+    import inspect
+    source = " ".join(inspect.getsource(appointment.book_appointment).split())
+    assert "AND slot_id <> %s" in source, "seats of the same session must not count as a doctor conflict"

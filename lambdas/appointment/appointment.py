@@ -562,6 +562,26 @@ def ensure_no_patient_overlap(cursor, patient_id, start, end, exclude_appointmen
         raise ApiError(409, patient_overlap_message(row))
 
 
+def doctor_conflict_message(cursor, appointment_id):
+    """Name the other session that blocks the doctor, so the cause is visible."""
+    cursor.execute(
+        """SELECT a.start_at_ist, a.end_at_ist, ct.type_name
+             FROM appointments a
+             LEFT JOIN consultation_types ct ON ct.consultation_type_id = a.consultation_type_id
+            WHERE a.appointment_id = %s""",
+        (int(appointment_id),),
+    )
+    row = cursor.fetchone() or {}
+    if not row.get("start_at_ist"):
+        return "This doctor already has a different session booked during the selected time."
+    kind = f" ({row['type_name']})" if row.get("type_name") else ""
+    return (
+        f"This doctor already has a different session{kind} booked from "
+        f"{_format_ist_time(row['start_at_ist'])} to {_format_ist_time(row['end_at_ist'])} (IST) "
+        "that overlaps the selected time. Please choose another slot."
+    )
+
+
 def request_hash(patient_id, doctor_id, slot_time):
     value = f"{patient_id}|{doctor_id}|{slot_time}"
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
@@ -753,6 +773,9 @@ def book_appointment(event, patient_id, request_id):
                 # Reject any overlapping active appointment for this doctor.
                 # Half-open intervals allow back-to-back appointments:
                 # 10:00-10:30 and 10:30-11:00 do not overlap.
+                # Appointments in the SAME slot are seats of one session (e.g. a
+                # Health Camp with capacity 10), not a conflict: the DynamoDB
+                # seat counter in reserve_slot() already caps them at capacity.
                 cursor.execute(
                     """SELECT appointment_id
                        FROM appointments
@@ -760,15 +783,14 @@ def book_appointment(event, patient_id, request_id):
                          AND status IN ('CONFIRMED', 'BOOKED')
                          AND start_at_ist < %s
                          AND end_at_ist > %s
+                         AND slot_id <> %s
                        LIMIT 1
                        FOR UPDATE""",
-                    (doctor_id, mysql_end, mysql_start),
+                    (doctor_id, mysql_end, mysql_start, slot_id),
                 )
-                if cursor.fetchone():
-                    raise ApiError(
-                        409,
-                        "This doctor already has an appointment during the selected time",
-                    )
+                conflict = cursor.fetchone()
+                if conflict:
+                    raise ApiError(409, doctor_conflict_message(cursor, conflict["appointment_id"]))
 
                 # start_at_ist is IST wall-clock time while RDS NOW() is UTC,
                 # so compare against the current IST time computed here.
