@@ -177,19 +177,6 @@
     <p class="schedule-consultation">{{ typ.get('type_name','Consultation') }}</p>
     <div class="schedule-capacity"><span>Capacity</span><strong>{{ booked }} / {{ capacity }} booked</strong></div>
     <div class="schedule-progress"><span style="width:{{ (booked / capacity * 100) if capacity else 0 }}%"></span></div>
-    {% if typ.get('type_name','')|lower == 'health camp session' and s.slotTime and s.slotTime[:19] > now_ist.strftime('%Y-%m-%dT%H:%M:%S') %}
-    <form method="post" action="{{ url_for('doctor.set_session_capacity_override') }}" class="session-capacity-override-form">
-     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-     <input type="hidden" name="consultation_type_id" value="{{ s.consultationTypeId }}">
-     <input type="hidden" name="slot_time" value="{{ s.slotTime }}">
-     <input type="hidden" name="date" value="{{ day }}">
-     <label>Session capacity (default {{ typ.get('capacity',10) }})
-      <input type="number" name="capacity" min="2" max="10" value="{{ capacity }}" required>
-     </label>
-     <button class="btn secondary small-btn" type="submit">Save session capacity</button>
-     {% if s.capacityOverride %}<small class="muted">Custom capacity for this session</small>{% endif %}
-    </form>
-    {% endif %}
     {% if booked_patients %}<details class="schedule-patients"><summary>{{ booked_patients|length }} booked patient(s)</summary>{% for p in booked_patients %}<div class="patient-line"><strong>{{ p.patient_first_name }} {{ p.patient_last_name }}{% if p.reschedule_count|default(0)|int > 0 %} <span class="status-pill good">Rescheduled</span>{% endif %}</strong><span>{{ p.patient_phone or 'Phone unavailable' }}{% if p.reschedule_count|default(0)|int > 0 %} · Rescheduled {{ p.reschedule_count }} time{{ '' if p.reschedule_count|int == 1 else 's' }}{% endif %}</span></div>{% endfor %}</details>{% endif %}
    </article>
   {% endfor %}
@@ -309,9 +296,6 @@
 .doctor-appointments-table .btn{white-space:nowrap}
  .appointment-outcome-actions{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:7px}
  .capacity-hint{display:block;margin-top:6px;font-weight:400;font-size:12px}.capacity-hint.field-error{color:var(--danger,#e5484d)}
- .session-capacity-override-form{display:flex;align-items:end;gap:8px;flex-wrap:wrap;margin-top:12px;padding-top:10px;border-top:1px solid var(--border,var(--line))}
- .session-capacity-override-form label{display:grid;gap:5px;font-size:12px;color:var(--muted);min-width:125px}
- .session-capacity-override-form input{width:110px;min-height:36px}
 @media(max-width:900px){.doctor-appointments-table{min-width:950px}}
 </style>
 {% endif %}</div></main></div>{% endblock %}

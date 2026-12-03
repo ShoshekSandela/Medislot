@@ -214,12 +214,13 @@
           <div class="empty-state"><div class="empty-icon">!</div><h3>Booking history could not be loaded</h3><p>Please try again. If the issue continues, contact support.</p><a class="btn secondary" href="{{ url_for('patient.booking_history') }}#booking-history">Try again</a></div>
           {% elif bookings %}
           <nav class="patient-booking-filter-nav" aria-label="Filter booking history" role="group">
+            <button type="button" data-booking-filter="upcoming" aria-pressed="false">Upcoming <span class="filter-count" data-booking-filter-count="upcoming">0</span></button>
             <button type="button" class="active" data-booking-filter="all" aria-pressed="true">All <span class="filter-count" data-booking-filter-count="all">0</span></button>
             <button type="button" data-booking-filter="completed" aria-pressed="false">Completed <span class="filter-count" data-booking-filter-count="completed">0</span></button>
             <button type="button" data-booking-filter="no_show" aria-pressed="false">No Show <span class="filter-count" data-booking-filter-count="no_show">0</span></button>
             <button type="button" data-booking-filter="cancelled" aria-pressed="false">Cancelled <span class="filter-count" data-booking-filter-count="cancelled">0</span></button>
           </nav>
-          <p class="muted patient-booking-filter-empty" data-booking-filter-empty hidden>No appointments match this status.</p>
+          <p class="muted patient-booking-filter-empty" data-booking-filter-empty hidden>No appointments match this filter.</p>
           <div class="patient-booking-list">
             {% for booking in bookings %}
             {% set status = (booking.status|string|upper) or 'STATUS UNAVAILABLE' %}
@@ -380,10 +381,12 @@
   const bookingCards=[...document.querySelectorAll('[data-booking-card]')];
   const bookingFilterEmpty=document.querySelector('[data-booking-filter-empty]');
   // Show live counts on each status tab and filter the cards in place.
-  const bookingCounts={all:bookingCards.length,completed:0,no_show:0,cancelled:0};
+  const todayForBookings={{ today|tojson }};
+  const bookingCounts={upcoming:0,all:bookingCards.length,completed:0,no_show:0,cancelled:0};
   bookingCards.forEach(card=>{
     const status=card.dataset.bookingStatus;
     if(Object.prototype.hasOwnProperty.call(bookingCounts,status)) bookingCounts[status]++;
+    if(status==='confirmed' && (card.dataset.bookingDate||'')>=todayForBookings) bookingCounts.upcoming++;
   });
   Object.entries(bookingCounts).forEach(([status,count])=>{
     const countNode=document.querySelector(`[data-booking-filter-count="${status}"]`);
@@ -397,7 +400,9 @@
       item.setAttribute('aria-pressed',active?'true':'false');
     });
     bookingCards.forEach(card=>{
-      const show=selected==='all'||card.dataset.bookingStatus===selected;
+      const status=card.dataset.bookingStatus;
+      const isUpcoming=status==='confirmed' && (card.dataset.bookingDate||'')>=todayForBookings;
+      const show=selected==='all'||(selected==='upcoming'?isUpcoming:status===selected);
       card.hidden=!show;
       if(show) visible++;
     });
