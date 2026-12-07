@@ -446,29 +446,30 @@ def booking_history():
                 continue
             doctor_id = booking.get("doctor_id") or booking.get("doctorId")
             doctor_key = str(doctor_id) if doctor_id is not None else ""
-            photo_url = (
-                booking.get("profile_photo_display_url")
-                or photo_by_doctor.get(doctor_key)
-            )
-
-            if not photo_url and doctor_key:
-                if doctor_key not in doctor_profile_cache:
-                    try:
-                        doctor_profile = get(f"/doctors/{int(doctor_key)}")
-                        if isinstance(doctor_profile, dict):
-                            doctor_profile = (
-                                doctor_profile.get("doctor")
-                                or doctor_profile.get("profile")
-                                or doctor_profile
-                            )
-                        doctor_profile_cache[doctor_key] = (
-                            doctor_profile.get("profile_photo_display_url")
-                            if isinstance(doctor_profile, dict) else None
+            # Always prefer the doctor-detail endpoint: it creates a fresh
+            # S3 presigned URL. Appointment and directory payloads can contain
+            # an older URL that has already expired.
+            if doctor_key and doctor_key not in doctor_profile_cache:
+                try:
+                    doctor_profile = get(f"/doctors/{int(doctor_key)}")
+                    if isinstance(doctor_profile, dict):
+                        doctor_profile = (
+                            doctor_profile.get("doctor")
+                            or doctor_profile.get("profile")
+                            or doctor_profile
                         )
-                    except (APIError, TypeError, ValueError):
-                        doctor_profile_cache[doctor_key] = None
-                photo_url = doctor_profile_cache[doctor_key]
+                    doctor_profile_cache[doctor_key] = (
+                        doctor_profile.get("profile_photo_display_url")
+                        if isinstance(doctor_profile, dict) else None
+                    )
+                except (APIError, TypeError, ValueError):
+                    doctor_profile_cache[doctor_key] = None
 
+            photo_url = (
+                doctor_profile_cache.get(doctor_key)
+                or photo_by_doctor.get(doctor_key)
+                or booking.get("profile_photo_display_url")
+            )
             booking["profile_photo_display_url"] = photo_url
 
     return render_template(
