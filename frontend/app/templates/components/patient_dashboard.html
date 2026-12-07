@@ -258,7 +258,7 @@
                 {% endif %}
                 {% set refund = refund_by_appointment.get(booking.appointment_id|string) if refund_by_appointment else none %}
                 {% if refund %}
-                  <div class="patient-refund-summary"><strong>Refund:</strong> ₹{{ refund.refund_amount }} ({{ refund.refund_percentage }}%)</div>
+                  <div class="patient-refund-summary"><strong>Refund:</strong> ₹{{ refund.refund_amount }} ({{ refund.refund_percentage }}%) · <strong>Deduction:</strong> {{ refund.deduction_percentage|default(100 - (refund.refund_percentage|float))|round(0)|int }}%</div>
                 {% endif %}
               </div>
             </article>

@@ -224,7 +224,7 @@
               <td>{{ r.start_at_ist|string|replace('T',' ') }}</td>
               <td>₹{{ '%.2f'|format((r.original_fee or 0)|float) }}</td>
               <td>{{ 'Doctor' if (r.cancellation_type|string|upper) == 'DOCTOR' else 'Patient' }}</td>
-              <td><strong>₹{{ '%.2f'|format((r.refund_amount or 0)|float) }}</strong><small>{{ r.refund_percentage or 0 }}% refund</small></td>
+              <td><strong>₹{{ '%.2f'|format((r.refund_amount or 0)|float) }}</strong><small>{{ r.refund_percentage or 0 }}% refund · {{ r.deduction_percentage|default(100 - (r.refund_percentage or 0)|float)|round(0)|int }}% deduction</small></td>
               <td>{{ r.created_at|string|replace('T',' ') }}</td>
             </tr>
           {% endfor %}

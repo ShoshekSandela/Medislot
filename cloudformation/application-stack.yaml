@@ -1398,7 +1398,7 @@ Resources:
       Name: !Sub /medislot/${Environment}/refund/tiers
       Type: String
       Description: MediSlot appointment cancellation refund tiers
-      Value: '{"tiers":[{"name":"FULL","minimum_hours_before":48,"refund_percentage":100},{"name":"PARTIAL","minimum_hours_before":24,"refund_percentage":50},{"name":"NONE","minimum_hours_before":0,"refund_percentage":0}]}'
+      Value: '{"tiers":[{"name":"MORE_THAN_48_HOURS","minimum_hours_before":48,"exclusive_minimum":true,"refund_percentage":100},{"name":"24_TO_48_HOURS","minimum_hours_before":24,"refund_percentage":75},{"name":"6_TO_24_HOURS","minimum_hours_before":6,"refund_percentage":50},{"name":"LESS_THAN_6_HOURS","minimum_hours_before":0,"refund_percentage":0}]}' 
 
 Outputs:
 

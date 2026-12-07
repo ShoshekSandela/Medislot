@@ -894,6 +894,7 @@ def get_refund_tiers():
             "name": name,
             "minimum_hours_before": threshold,
             "refund_percentage": percentage,
+            "exclusive_minimum": bool(tier.get("exclusive_minimum", False)),
         })
     normalised.sort(key=lambda item: item["minimum_hours_before"], reverse=True)
     if normalised[-1]["minimum_hours_before"] != 0:
@@ -902,7 +903,7 @@ def get_refund_tiers():
 
 
 def calculate_refund_tier(appointment_start, now, tiers):
-    """The threshold is inclusive: the exact cutoff receives that tier's percentage."""
+    """Select a refund band; exclusive_minimum supports the strict >48-hour tier."""
     if appointment_start.tzinfo is None:
         appointment_start = appointment_start.replace(tzinfo=IST)
     if now.tzinfo is None:
@@ -910,7 +911,8 @@ def calculate_refund_tier(appointment_start, now, tiers):
     seconds_before = Decimal(str((appointment_start - now).total_seconds()))
     hours_before = seconds_before / Decimal("3600")
     for tier in tiers:
-        if hours_before >= tier["minimum_hours_before"]:
+        threshold = tier["minimum_hours_before"]
+        if (hours_before > threshold) if tier.get("exclusive_minimum", False) else (hours_before >= threshold):
             return tier
     return tiers[-1]
 
@@ -1030,6 +1032,7 @@ def cancel_appointment(appointment_id, caller_id, role):
         "refund_tier": tier["name"],
         "original_fee": str(original_fee),
         "refund_percentage": str(tier["refund_percentage"]),
+        "deduction_percentage": str(Decimal("100") - tier["refund_percentage"]),
         "refund_amount": str(refund_amount),
         "already_cancelled": already_cancelled,
     }
@@ -1196,6 +1199,7 @@ def cancel_doctor_slot(event, doctor_id):
             "status": "CANCELLED_BY_DOCTOR",
             "cancellation_type": "DOCTOR",
             "refund_percentage": "100",
+            "deduction_percentage": "0",
             "refund_tier": "DOCTOR_FULL",
         }
         if item["appointment_id"] in newly_cancelled_ids:

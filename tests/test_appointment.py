@@ -198,51 +198,31 @@ def test_booking_without_existing_revision_still_uses_count_compare_and_swap(mon
     assert table.item["bookedCount"] == 10
     assert table.item["bookedCount"] <= table.item["capacity"]
 
-def test_refund_tier_cutoff_is_inclusive():
+def test_refund_tier_cutoff_matches_cancellation_policy():
     tiers = [
-        {"name": "FULL", "minimum_hours_before": Decimal("48"), "refund_percentage": Decimal("100")},
-        {"name": "PARTIAL", "minimum_hours_before": Decimal("24"), "refund_percentage": Decimal("50")},
-        {"name": "NONE", "minimum_hours_before": Decimal("0"), "refund_percentage": Decimal("0")},
+        {"name": "MORE_THAN_48_HOURS", "minimum_hours_before": Decimal("48"),
+         "exclusive_minimum": True, "refund_percentage": Decimal("100")},
+        {"name": "24_TO_48_HOURS", "minimum_hours_before": Decimal("24"),
+         "refund_percentage": Decimal("75")},
+        {"name": "6_TO_24_HOURS", "minimum_hours_before": Decimal("6"),
+         "refund_percentage": Decimal("50")},
+        {"name": "LESS_THAN_6_HOURS", "minimum_hours_before": Decimal("0"),
+         "refund_percentage": Decimal("0")},
     ]
     now = datetime(2026, 12, 1, 9, 0, tzinfo=timezone(timedelta(hours=5, minutes=30)))
 
-    exact_48 = appointment.calculate_refund_tier(now + timedelta(hours=48), now, tiers)
-    just_under_48 = appointment.calculate_refund_tier(
-        now + timedelta(hours=48) - timedelta(seconds=1), now, tiers
-    )
-    exact_24 = appointment.calculate_refund_tier(now + timedelta(hours=24), now, tiers)
-    just_under_24 = appointment.calculate_refund_tier(
-        now + timedelta(hours=24) - timedelta(seconds=1), now, tiers
-    )
-    exact_0 = appointment.calculate_refund_tier(now, now, tiers)
+    def tier_at(hours, seconds=0):
+        return appointment.calculate_refund_tier(
+            now + timedelta(hours=hours, seconds=seconds), now, tiers
+        )
 
-    assert exact_48["name"] == "FULL"
-    assert just_under_48["name"] == "PARTIAL"
-    assert exact_24["name"] == "PARTIAL"
-    assert just_under_24["name"] == "NONE"
-    assert exact_0["name"] == "NONE"
-
-
-class FakeIdempotencyTable:
-    name = "test-idempotency"
-
-    def __init__(self):
-        self.item = None
-
-    def put_item(self, Item, ConditionExpression):
-        if self.item is not None:
-            raise ClientError(
-                {"Error": {"Code": "ConditionalCheckFailedException", "Message": "exists"}},
-                "PutItem",
-            )
-        self.item = dict(Item)
-
-    def get_item(self, Key, ConsistentRead=False):
-        return {"Item": dict(self.item)} if self.item else {}
-
-    def update_item(self, Key, UpdateExpression, ExpressionAttributeNames, ExpressionAttributeValues):
-        self.item["status"] = ExpressionAttributeValues[":complete"]
-        self.item["response"] = ExpressionAttributeValues[":response"]
+    assert tier_at(48, 1)["refund_percentage"] == Decimal("100")
+    assert tier_at(48)["refund_percentage"] == Decimal("75")
+    assert tier_at(24)["refund_percentage"] == Decimal("75")
+    assert tier_at(24, -1)["refund_percentage"] == Decimal("50")
+    assert tier_at(6)["refund_percentage"] == Decimal("50")
+    assert tier_at(6, -1)["refund_percentage"] == Decimal("0")
+    assert tier_at(0)["refund_percentage"] == Decimal("0")
 
 
 def test_idempotency_replay_returns_the_original_appointment(monkeypatch):
