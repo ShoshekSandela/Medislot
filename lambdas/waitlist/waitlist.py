@@ -222,9 +222,6 @@ def _insert_appointment(offer, slot, offer_id):
             )
             if cursor.fetchone():
                 raise appt.ApiError(409, "You already have a booking for this slot")
-            # Same rule as direct booking: no overlapping appointments for one
-            # patient across any doctor. The patient row lock above makes it exact.
-            appt.ensure_no_patient_overlap(cursor, patient_id, start, end)
             # RDS is the pricing source of truth, as in the booking path.
             cursor.execute(
                 """SELECT consultation_fee FROM consultation_types

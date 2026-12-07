@@ -831,7 +831,7 @@ def test_env_override_cannot_raise_active_limit_above_three(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# A patient may not hold overlapping appointments, even with different doctors
+# Patient appointments may overlap across different doctors; doctor conflicts remain blocked.
 # ---------------------------------------------------------------------------
 
 class PatientOverlapCursor:
@@ -947,24 +947,19 @@ def _book_with(monkeypatch, db, start, end, released=None):
     return appointment.book_appointment(event, 10, "req-overlap"), released
 
 
-def test_patient_cannot_book_overlapping_slot_with_another_doctor(monkeypatch, quiet_aws):
-    # Patient holds 09:00-10:00 with Dr. Rao; now tries 09:30-10:00 with doctor 42.
+def test_patient_can_book_overlapping_slot_with_another_doctor(monkeypatch, quiet_aws):
     db = PatientOverlapDB([_existing((9, 0), (10, 0))])
-    with pytest.raises(appointment.ApiError) as error:
-        _book_with(monkeypatch, db, "2099-12-01T09:30:00+05:30", "2099-12-01T10:00:00+05:30")
-    assert error.value.status_code == 409
-    assert "overlaps" in error.value.message
-    assert "Dr. Asha Rao" in error.value.message and "9:00 AM to 10:00 AM" in error.value.message
-    assert db.inserted == [] and db.commits == 0
+    result, released = _book_with(monkeypatch, db, "2099-12-01T09:30:00+05:30", "2099-12-01T10:00:00+05:30")
+    assert result["statusCode"] == 201
+    assert released == [] and db.inserted and db.commits == 1
 
 
-def test_overlap_rejection_releases_the_reserved_seat(monkeypatch, quiet_aws):
+def test_patient_overlap_does_not_release_reserved_seat(monkeypatch, quiet_aws):
     db = PatientOverlapDB([_existing((9, 0), (10, 0))])
     released = []
-    with pytest.raises(appointment.ApiError):
-        _book_with(monkeypatch, db, "2099-12-01T08:30:00+05:30", "2099-12-01T09:15:00+05:30", released)
-    # The DynamoDB seat claimed before the RDS check must be handed back.
-    assert len(released) == 1
+    result, _ = _book_with(monkeypatch, db, "2099-12-01T08:30:00+05:30", "2099-12-01T09:15:00+05:30", released)
+    assert result["statusCode"] == 201
+    assert released == [] and db.commits == 1
 
 
 @pytest.mark.parametrize("start,end", [
@@ -972,11 +967,11 @@ def test_overlap_rejection_releases_the_reserved_seat(monkeypatch, quiet_aws):
     ("2099-12-01T08:30:00+05:30", "2099-12-01T10:30:00+05:30"),  # wraps the existing one
     ("2099-12-01T08:30:00+05:30", "2099-12-01T09:01:00+05:30"),  # overlaps its start
 ])
-def test_every_kind_of_overlap_is_blocked(monkeypatch, quiet_aws, start, end):
+def test_every_kind_of_patient_overlap_is_allowed(monkeypatch, quiet_aws, start, end):
     db = PatientOverlapDB([_existing((9, 0), (10, 0))])
-    with pytest.raises(appointment.ApiError) as error:
-        _book_with(monkeypatch, db, start, end)
-    assert error.value.status_code == 409
+    result, released = _book_with(monkeypatch, db, start, end)
+    assert result["statusCode"] == 201
+    assert released == [] and db.commits == 1
 
 
 @pytest.mark.parametrize("start,end", [

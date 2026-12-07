@@ -394,14 +394,10 @@ def _other_doctor_appointment(start, minutes=60, appointment_id=2, patient_id=7)
     }
 
 
-def test_reschedule_into_time_overlapping_another_doctor_is_rejected_before_claiming(world):
-    # Patient already sees another doctor 15 minutes into the target slot.
+def test_reschedule_may_overlap_another_doctors_appointment(world):
+    # Patient appointments with different doctors may overlap by design.
     world["db"].rows[2] = _other_doctor_appointment(TARGET_AT - timedelta(minutes=15))
-    with pytest.raises(rs.RescheduleRejected) as error:
-        rs.validate({"patient_id": 7, "appointment_id": 1, "target_slot_time": iso(TARGET_START)})
-    assert error.value.status_code == 409
-    assert "overlaps" in str(error.value)
-    assert counts(world) == (1, 0), "no seat may be claimed for a rejected reschedule"
+    assert run_saga(world) == "RESCHEDULED"
 
 
 def test_reschedule_back_to_back_with_another_appointment_is_allowed(world):
@@ -410,12 +406,11 @@ def test_reschedule_back_to_back_with_another_appointment_is_allowed(world):
     assert run_saga(world) == "RESCHEDULED"
 
 
-def test_overlap_created_after_validation_is_caught_at_commit(world):
+def test_overlap_created_after_validation_does_not_block_commit(world):
     record = rs.validate({"patient_id": 7, "appointment_id": 1, "target_slot_time": iso(TARGET_START)})
     rs.claim_target(record)
     rs.release_original(record)
-    # A concurrent booking for the same patient lands before the commit step.
+    # A concurrent booking for another doctor may overlap; it is not a conflict.
     world["db"].rows[2] = _other_doctor_appointment(TARGET_AT + timedelta(minutes=10))
-    with pytest.raises(rs.RescheduleRejected):
-        rs.commit_appointment(record)
-    assert world["db"].rows[1]["slot_id"] == ORIGINAL_SLOT_ID
+    assert rs.commit_appointment(record)["committed"] is True
+    assert world["db"].rows[1]["slot_id"] == record["target_slot_id"]

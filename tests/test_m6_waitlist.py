@@ -362,18 +362,14 @@ def test_joining_waitlist_publishes_waitlist_joined_event(env):
     assert "WaitlistJoined" in names
 
 
-def test_accepting_offer_that_overlaps_another_appointment_is_rejected(monkeypatch):
-    """Waitlist acceptance follows the same no-overlap rule as direct booking."""
-    from datetime import datetime as _dt
+def test_accepting_offer_that_overlaps_another_doctors_appointment_is_allowed(monkeypatch):
+    """Waitlist acceptance allows patient overlap across different doctors."""
     executed = []
 
     class Cursor:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
+        lastrowid = 901
+        def __enter__(self): return self
+        def __exit__(self, *exc): return False
         def execute(self, sql, params=()):
             sql_norm = " ".join(sql.split())
             executed.append(sql_norm)
@@ -381,37 +377,28 @@ def test_accepting_offer_that_overlaps_another_appointment_is_rejected(monkeypat
                 self.result = {"patient_id": 7, "account_status": "ACTIVE"}
             elif "COUNT(*) AS n" in sql_norm:
                 self.result = {"n": 0}
-            elif "a.start_at_ist < %s AND a.end_at_ist > %s" in sql_norm:
-                # Another doctor's 09:00-10:00 overlaps the offered 09:30 seat.
-                self.result = {"appointment_id": 5, "doctor_first_name": "Asha", "doctor_last_name": "Rao",
-                               "start_at_ist": _dt(2099, 12, 1, 9, 0), "end_at_ist": _dt(2099, 12, 1, 10, 0)}
             elif sql_norm.startswith("SELECT appointment_id FROM appointments"):
                 self.result = None
+            elif sql_norm.startswith("SELECT consultation_fee FROM consultation_types"):
+                self.result = {"consultation_fee": "500.00"}
+            elif sql_norm.startswith("INSERT INTO appointments"):
+                self.result = None
             else:
-                raise AssertionError("must stop before pricing/insert: " + sql_norm)
-
-        def fetchone(self):
-            return self.result
+                raise AssertionError("unexpected SQL: " + sql_norm)
+        def fetchone(self): return self.result
 
     class Connection:
-        def cursor(self):
-            return Cursor()
-
-        def commit(self):
-            raise AssertionError("nothing may be committed")
-
-        def rollback(self):
-            pass
-
-        def close(self):
-            pass
+        def cursor(self): return Cursor()
+        def commit(self): pass
+        def rollback(self): pass
+        def close(self): pass
 
     monkeypatch.setattr(appt, "emit_metric", lambda *a, **k: None)
     monkeypatch.setattr(appt, "connect_db", lambda: Connection())
     offer = {"slotTime": "2099-12-01T09:30:00+05:30", "patientId": "7", "doctorId": "42",
              "slotId": "42#7#3#2099-12-01T09:30:00+05:30"}
     slot = {"endTime": "2099-12-01T10:00:00+05:30", "hospitalId": 7, "consultationTypeId": 3}
-    with pytest.raises(appt.ApiError) as error:
-        wl._insert_appointment(offer, slot, "offer-1")
-    assert error.value.status_code == 409 and "overlaps" in error.value.message
-    assert not any(s.startswith("INSERT") for s in executed)
+    result = wl._insert_appointment(offer, slot, "offer-1")
+    assert result["status"] == "CONFIRMED"
+    assert any(s.startswith("INSERT INTO appointments") for s in executed)
+    assert not any("a.start_at_ist < %s AND a.end_at_ist > %s" in s for s in executed)
