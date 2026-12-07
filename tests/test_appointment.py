@@ -225,6 +225,30 @@ def test_refund_tier_cutoff_matches_cancellation_policy():
     assert tier_at(0)["refund_percentage"] == Decimal("0")
 
 
+class FakeIdempotencyTable:
+    """Minimal in-memory DynamoDB table for idempotency unit tests."""
+
+    name = "test-idempotency"
+
+    def __init__(self):
+        self.item = None
+
+    def put_item(self, Item, ConditionExpression):
+        if self.item is not None:
+            raise ClientError(
+                {"Error": {"Code": "ConditionalCheckFailedException", "Message": "exists"}},
+                "PutItem",
+            )
+        self.item = dict(Item)
+
+    def get_item(self, Key, ConsistentRead=False):
+        return {"Item": dict(self.item)} if self.item else {}
+
+    def update_item(self, Key, UpdateExpression, ExpressionAttributeNames, ExpressionAttributeValues):
+        self.item["status"] = ExpressionAttributeValues[":complete"]
+        self.item["response"] = ExpressionAttributeValues[":response"]
+
+
 def test_idempotency_replay_returns_the_original_appointment(monkeypatch):
     table = FakeIdempotencyTable()
     monkeypatch.setattr(appointment, "idempotency_table", table)
