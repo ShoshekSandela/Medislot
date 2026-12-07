@@ -428,6 +428,14 @@ def booking_history():
     except APIError:
         directory = {"doctors": [], "pagination": {"total": 0, "total_pages": 1, "page": 1}}
 
+    # The sidebar uses in-page navigation. When a patient opens booking history
+    # and then selects Find doctors, the same template must already contain
+    # doctor cards instead of an empty search-results placeholder.
+    try:
+        doctors = get("/doctors", params={"page": 1, "page_size": 10})
+    except APIError:
+        doctors = directory
+
     # Use a fresh signed URL for each doctor represented in booking history.
     # Cache the profile lookup so multiple appointments with the same doctor
     # do not trigger repeated API calls.
@@ -474,7 +482,7 @@ def booking_history():
 
     return render_template(
         "components/patient_dashboard.html", profile=profile,
-        doctors=None, directory=directory, filters={},
+        doctors=doctors, directory=directory, filters={},
         selected_doctor=None, availability=None, bookings=bookings,
         refund_by_appointment=refund_by_appointment,
         active_page="booking-history", today=_today_ist().isoformat(),
