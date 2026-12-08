@@ -136,7 +136,7 @@ def test_patient_reschedule_page_shows_matching_slots(client):
     client.post("/patient/login", data={
         "email": "patient@example.com", "password": "StrongPassword123!"
     })
-    response = client.get("/patient/reschedule/123?date=2026-12-01")
+    response = client.get("/patient/reschedule/123?date=2099-12-01")
     assert response.status_code == 200
     assert b"Reschedule appointment" in response.data
     assert b"target_slot_time" in response.data
@@ -147,7 +147,7 @@ def test_patient_reschedule_page_shows_limit_usage(client):
     client.post("/patient/login", data={
         "email": "patient@example.com", "password": "StrongPassword123!"
     })
-    response = client.get("/patient/reschedule/123?date=2026-12-01")
+    response = client.get("/patient/reschedule/123?date=2099-12-01")
     assert b"Reschedules used:</strong> 0 of 2" in response.data
     assert b"maximum of 2 times" in response.data
 
@@ -156,7 +156,7 @@ def test_patient_cannot_open_reschedule_after_two_reschedules(client):
     client.post("/patient/login", data={
         "email": "patient@example.com", "password": "StrongPassword123!"
     })
-    response = client.get("/patient/reschedule/124?date=2026-12-01")
+    response = client.get("/patient/reschedule/124?date=2099-12-01")
     assert response.status_code == 302
     assert "/patient/booking-history" in response.headers["Location"]
 
