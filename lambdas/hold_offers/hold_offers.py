@@ -44,7 +44,6 @@ def issue_offer(repo, store, *, slot_id, doctor_id, slot_time, hold_token, now_e
         return None  # this freed seat has already been processed
 
     offer_id = uuid.uuid4().hex
-    appt.emit_metric("WaitlistPromotions", 1)
     hold_seconds = get_setting("waitlist/hold-seconds", 900)
     for waiter in waiters:
         if not repo.set_waitlist_status(waiter["patientId"], waiter["waitlistSortKey"], "WAITING", "OFFERED"):
@@ -62,6 +61,8 @@ def issue_offer(repo, store, *, slot_id, doctor_id, slot_time, hold_token, now_e
             "holdToken": hold_token,
         }
         if repo.put_offer(offer):
+            # Count only a promotion that was persisted successfully.
+            appt.emit_metric("WaitlistPromotions", 1)
             publish("WaitlistOfferIssued", {
                 "offer_id": offer_id, "patient_id": offer["patientId"], "slot_id": slot_id,
                 "expires_at": offer["expiresAt"],

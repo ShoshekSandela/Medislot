@@ -270,6 +270,45 @@ Resources:
       AlarmActions:
         - !Ref AlarmTopicArn
 
+  NotificationLambdaErrorRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub medislot-${Environment}-notification-error-rate
+      AlarmDescription: Notification Lambda errors exceed the configured invocation percentage
+      EvaluationPeriods: 2
+      Threshold: !Ref LambdaErrorRateThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Metrics:
+        - Id: errors
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Errors
+              Dimensions:
+                - Name: FunctionName
+                  Value: !Sub medislot-${Environment}-notification
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: invocations
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Invocations
+              Dimensions:
+                - Name: FunctionName
+                  Value: !Sub medislot-${Environment}-notification
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: rate
+          Expression: IF(invocations > 0, 100 * FILL(errors, 0) / invocations, 0)
+          Label: Notification Lambda error percent
+          ReturnData: true
+      AlarmActions:
+        - !Ref AlarmTopicArn
+
   # =========================================================
   # OPERATIONS DASHBOARD
   # =========================================================
@@ -362,9 +401,26 @@ Resources:
                  [{"expression": "SEARCH('{MediSlot/Bookings,Environment,Tier,CancellationType} MetricName=\"CancellationsByTier\" Environment=\"${Environment}\"', 'Sum', 300)", "label": "Cancellations by tier"}],
                  [{"expression": "SEARCH('{MediSlot/Bookings,Environment,Currency} MetricName=\"RefundAmountTotal\" Environment=\"${Environment}\" Currency=\"INR\"', 'Sum', 300)", "label": "Refund amount (INR)"}]
                ]}},
-            {"type": "alarm", "x": 0, "y": 48, "width": 24, "height": 4,
+            {"type": "metric", "x": 0, "y": 48, "width": 24, "height": 8,
+             "properties": {"title": "Milestone 7 - 12 custom business metrics", "region": "${AWS::Region}", "period": 300,
+               "metrics": [
+                 [{"expression": "SEARCH('{MediSlot/Bookings,Environment} MetricName=\"AppointmentsBooked\" Environment=\"${Environment}\"', 'Sum', 300)", "label": "AppointmentsBooked"}],
+                 [{"expression": "SEARCH('{MediSlot/Bookings,Environment} MetricName=\"BookingsRejectedFull\" Environment=\"${Environment}\"', 'Sum', 300)", "label": "BookingsRejectedFull"}],
+                 [{"expression": "SEARCH('{MediSlot/Bookings,Environment} MetricName=\"BookingConflictRetries\" Environment=\"${Environment}\"', 'Sum', 300)", "label": "BookingConflictRetries"}],
+                 [{"expression": "SEARCH('{MediSlot/Bookings,Environment} MetricName=\"ReschedulesSucceeded\" Environment=\"${Environment}\"', 'Sum', 300)", "label": "ReschedulesSucceeded"}],
+                 [{"expression": "SEARCH('{MediSlot/Bookings,Environment} MetricName=\"ReschedulesCompensated\" Environment=\"${Environment}\"', 'Sum', 300)", "label": "ReschedulesCompensated"}],
+                 [{"expression": "SEARCH('{MediSlot/Bookings,Environment,Tier,CancellationType} MetricName=\"CancellationsByTier\" Environment=\"${Environment}\"', 'Sum', 300)", "label": "CancellationsByTier"}],
+                 [{"expression": "SEARCH('{MediSlot/Bookings,Environment,Currency} MetricName=\"RefundAmountTotal\" Environment=\"${Environment}\" Currency=\"INR\"', 'Sum', 300)", "label": "RefundAmountTotal (INR)"}],
+                 [{"expression": "SEARCH('{MediSlot/Bookings,Environment} MetricName=\"WaitlistPromotions\" Environment=\"${Environment}\"', 'Sum', 300)", "label": "WaitlistPromotions"}],
+                 [{"expression": "SEARCH('{MediSlot/Bookings,Environment} MetricName=\"OffersExpired\" Environment=\"${Environment}\"', 'Sum', 300)", "label": "OffersExpired"}],
+                 [{"expression": "SEARCH('{MediSlot/Bookings,Environment} MetricName=\"SlotUtilisationPercent\" Environment=\"${Environment}\"', 'Average', 300)", "label": "SlotUtilisationPercent"}],
+                 [{"expression": "SEARCH('{MediSlot/Bookings,Environment} MetricName=\"NoShowRate\" Environment=\"${Environment}\"', 'Average', 300)", "label": "NoShowRate"}],
+                 [{"expression": "SEARCH('{MediSlot/Bookings,Environment} MetricName=\"NotificationsDispatched\" Environment=\"${Environment}\"', 'Sum', 300)", "label": "NotificationsDispatched"}]
+               ]}},
+            {"type": "alarm", "x": 0, "y": 56, "width": 24, "height": 4,
              "properties": {"title": "Alarm status",
-               "alarms": ["arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:medislot-${Environment}-reschedule-compensated"]}}
+               "alarms": ["arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:medislot-${Environment}-reschedule-compensated",
+                          "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:medislot-${Environment}-notification-error-rate"]}}
           ]
         }
 
