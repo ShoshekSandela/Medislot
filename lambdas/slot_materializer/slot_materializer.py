@@ -223,29 +223,9 @@ def create_slot(
         end_ist,
     )
 
-    # A per-session override takes precedence over the consultation type default.
-    # The key is the exact IST start time, so one session never changes another.
-    with connection.cursor() as cursor:
-        cursor.execute(
-            """SELECT capacity
-               FROM slot_capacity_overrides
-               WHERE doctor_id = %s
-                 AND consultation_type_id = %s
-                 AND slot_start_ist = %s
-               LIMIT 1""",
-            (
-                int(availability["doctor_id"]),
-                int(availability["consultation_type_id"]),
-                start_ist.replace(tzinfo=None),
-            ),
-        )
-        override_row = cursor.fetchone()
-
-    has_capacity_override = override_row is not None
-    effective_capacity = int(
-        override_row["capacity"] if has_capacity_override
-        else availability.get("capacity", 1)
-    )
+    # Capacity is defined once on consultation_types and copied to every
+    # generated slot. Health Camp Sessions use the configured 2–10 capacity.
+    effective_capacity = int(availability.get("capacity", 1))
 
     slot_id = (
         f"{availability['doctor_id']}#"
@@ -268,7 +248,6 @@ def create_slot(
         "consultationTypeId": int(availability["consultation_type_id"]),
         "consultationFee": str(availability.get("consultation_fee", "0.00")),
         "capacity": effective_capacity,
-        "capacityOverride": has_capacity_override,
         "bookedCount": 0,
         "slotTime": start_ist.isoformat(timespec="seconds"),
         "endTime": end_ist.isoformat(timespec="seconds"),
@@ -333,17 +312,13 @@ def create_slot(
                     "#hospital_id = :hospital_id, "
                     "#consultation_type_id = :consultation_type_id, "
                     "#consultation_fee = :fee, #capacity = :capacity, "
-                    "#capacity_override = :capacity_override, "
-                    "#end_time = :end_time, #timezone = :timezone"
+                    "#end_time = :end_time, #timezone = :timezone "
+                    "REMOVE #capacity_override"
                 ),
                 ConditionExpression=(
                     "slotId = :slot_id AND "
-                    + (
-                        "(attribute_not_exists(bookedCount) OR bookedCount <= :capacity) "
-                        "AND (attribute_not_exists(heldCount) OR heldCount <= :capacity)"
-                        if has_capacity_override
-                        else "(attribute_not_exists(bookedCount) OR bookedCount = :zero)"
-                    )
+                    + "(attribute_not_exists(bookedCount) OR bookedCount <= :capacity) "
+                    "AND (attribute_not_exists(heldCount) OR heldCount <= :capacity) "
                     + " AND #status <> :doctor_cancelled "
                     "AND #status <> :legacy_cancelled "
                     "AND #status <> :cancelling"
@@ -366,10 +341,8 @@ def create_slot(
                     ":consultation_type_id": int(availability["consultation_type_id"]),
                     ":fee": str(availability.get("consultation_fee", "0.00")),
                     ":capacity": effective_capacity,
-                    ":capacity_override": has_capacity_override,
                     ":end_time": end_ist.isoformat(timespec="seconds"),
                     ":timezone": "Asia/Kolkata",
-                    ":zero": 0,
                     ":slot_id": slot_id,
                     ":doctor_cancelled": "SLOT_CANCELLED_BY_DOCTOR",
                     ":legacy_cancelled": "CANCELLED",
@@ -617,8 +590,7 @@ def materialize_day(connection, slots_table, target_date, doctor_id=None, reques
                     ExpressionAttributeValues={
                         ":inactive": "INACTIVE",
                         ":false": False,
-                        ":zero": 0,
-                        ":doctor_cancelled": "SLOT_CANCELLED_BY_DOCTOR",
+                            ":doctor_cancelled": "SLOT_CANCELLED_BY_DOCTOR",
                         ":legacy_cancelled": "CANCELLED",
                         ":cancelling": "CANCELLING",
                     },

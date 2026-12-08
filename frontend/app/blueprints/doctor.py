@@ -2607,30 +2607,6 @@ def appointment_outcome(appointment_id):
     return redirect(url_for("doctor.appointments", view="today"))
 
 
-@bp.post("/schedule/session-capacity-override")
-@doctor_required
-def set_session_capacity_override():
-    """Save one Health Camp session's capacity override."""
-    try:
-        consultation_type_id = int(request.form.get("consultation_type_id") or 0)
-        capacity = int(request.form.get("capacity") or 0)
-        slot_time = (request.form.get("slot_time") or "").strip()
-        if not 2 <= capacity <= 10:
-            raise ValueError("Health Camp session capacity must be between 2 and 10.")
-        post(
-            "/doctors/session-capacity-overrides",
-            {
-                "consultation_type_id": consultation_type_id,
-                "slot_time": slot_time,
-                "capacity": capacity,
-            },
-        )
-        flash("Health Camp session capacity updated.", "success")
-    except (ValueError, APIError) as exc:
-        flash(getattr(exc, "message", str(exc)), "error")
-    return redirect(url_for("doctor.schedule", view="day", date=(request.form.get("date") or date.today().isoformat())))
-
-
 @bp.post("/appointments/<int:appointment_id>/cancel")
 @doctor_required
 def cancel_appointment(appointment_id):
