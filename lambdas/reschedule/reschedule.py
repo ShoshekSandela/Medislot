@@ -78,8 +78,8 @@ def validate(state):
 
     now = datetime.now(appt.IST).replace(tzinfo=None)
     cutoff_hours = get_setting("reschedule/cutoff-hours", 6)
-    if row["start_at_ist"] - now < timedelta(hours=cutoff_hours):
-        raise RescheduleRejected(409, f"Appointments within {cutoff_hours} hours cannot be rescheduled")
+    if row["start_at_ist"] - now <= timedelta(hours=cutoff_hours):
+        raise RescheduleRejected(409, f"Rescheduling is allowed only more than {cutoff_hours} hours before your appointment.")
     if int(row["reschedule_count"] or 0) >= MAX_RESCHEDULES_PER_APPOINTMENT:
         raise RescheduleRejected(409, RESCHEDULE_LIMIT_MESSAGE)
     if target_start <= now:
@@ -306,6 +306,18 @@ def start_reschedule(event, patient_id, *, client=None, state_machine_arn=None):
         raise ApiError(404, "Appointment was not found")
     if str(appointment["status"]).upper() != "CONFIRMED":
         raise ApiError(409, "Only confirmed appointments can be rescheduled")
+    # Enforce the cutoff before starting Step Functions so patients receive an
+    # immediate 409 response and no Saga/seat claim can begin inside the window.
+    appointment_start = appointment.get("start_at_ist")
+    if not appointment_start:
+        raise ApiError(409, "Appointment time is unavailable; rescheduling cannot be verified")
+    now_ist = datetime.now(appt.IST).replace(tzinfo=None)
+    cutoff_hours = get_setting("reschedule/cutoff-hours", 6)
+    if appointment_start - now_ist <= timedelta(hours=cutoff_hours):
+        raise ApiError(
+            409,
+            f"Rescheduling is allowed only more than {cutoff_hours} hours before your appointment.",
+        )
     current_reschedule_count = int(appointment.get("reschedule_count") or 0)
     if current_reschedule_count >= MAX_RESCHEDULES_PER_APPOINTMENT:
         # Reject synchronously so the patient sees the reason immediately

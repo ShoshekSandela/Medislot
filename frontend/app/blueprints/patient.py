@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 import uuid
 
@@ -76,6 +76,26 @@ def _reschedule_count(booking):
 
 def _today_ist():
     return datetime.now(ZoneInfo("Asia/Kolkata")).date()
+
+
+def _reschedule_allowed(booking, cutoff_hours=6):
+    """Return True only when the appointment starts strictly beyond the cutoff."""
+    value = (booking or {}).get("start_at_ist") or (booking or {}).get("startAt")
+    if not value:
+        return False
+    try:
+        if isinstance(value, datetime):
+            start = value
+        else:
+            start = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        ist = ZoneInfo("Asia/Kolkata")
+        if start.tzinfo is None:
+            start = start.replace(tzinfo=ist)
+        else:
+            start = start.astimezone(ist)
+        return start > datetime.now(ist) + timedelta(hours=cutoff_hours)
+    except (TypeError, ValueError):
+        return False
 
 
 def _safe_profile():
@@ -452,6 +472,7 @@ def booking_history():
         for booking in bookings:
             if not isinstance(booking, dict):
                 continue
+            booking["reschedule_allowed"] = _reschedule_allowed(booking)
             doctor_id = booking.get("doctor_id") or booking.get("doctorId")
             doctor_key = str(doctor_id) if doctor_id is not None else ""
             # Always prefer the doctor-detail endpoint: it creates a fresh
@@ -607,6 +628,12 @@ def reschedule_form(appointment_id):
     try:
         detail_result = get(f"/appointments/{appointment_id}")
         booking = detail_result.get("appointment", {}) if isinstance(detail_result, dict) else {}
+        if not _reschedule_allowed(booking):
+            flash(
+                "Rescheduling is allowed only more than 6 hours before your appointment.",
+                "error",
+            )
+            return redirect(url_for("patient.booking_history") + "#booking-history")
         if _reschedule_count(booking) >= MAX_RESCHEDULES_PER_APPOINTMENT:
             flash(
                 f"This appointment has already been rescheduled {MAX_RESCHEDULES_PER_APPOINTMENT} times, "

@@ -248,8 +248,10 @@
                   {% set reschedules_used = booking.reschedule_count|default(0)|int %}
                   {% if reschedules_used >= max_reschedules %}
                     <small class="cancellation-origin reschedule-limit-note">Reschedule limit reached ({{ reschedules_used }} of {{ max_reschedules }} used)</small>
-                  {% else %}
+                  {% elif booking.reschedule_allowed|default(false) %}
                     <a class="btn secondary" href="{{ url_for('patient.reschedule_form', appointment_id=booking.appointment_id) }}">Reschedule</a>
+                  {% else %}
+                    <small class="cancellation-origin reschedule-limit-note">Rescheduling is available only more than 6 hours before the appointment.</small>
                   {% endif %}
                   <form method="post" action="{{ url_for('patient.cancel_booking', appointment_id=booking.appointment_id) }}" onsubmit="return confirm('Cancel this appointment? The applicable refund will be calculated using the cancellation policy.');">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
