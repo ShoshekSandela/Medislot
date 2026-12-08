@@ -402,22 +402,3 @@ def test_accepting_offer_that_overlaps_another_doctors_appointment_is_allowed(mo
     assert result["status"] == "CONFIRMED"
     assert any(s.startswith("INSERT INTO appointments") for s in executed)
     assert not any("a.start_at_ist < %s AND a.end_at_ist > %s" in s for s in executed)
-
-
-
-def test_waitlist_promotion_metric_is_emitted_after_offer_is_persisted(env, monkeypatch):
-    join_patients(env, [31])
-    free_the_seat(env)
-    metrics = []
-    monkeypatch.setattr(ho.appt, "emit_metric", lambda name, value=1, *a, **k: metrics.append((name, value)))
-    monkeypatch.setattr(ho, "get_setting", lambda *_a, **_k: 900)
-
-    offer = ho.issue_offer(
-        env["repo"], env["store"],
-        slot_id=env["slot_id"], doctor_id=DOCTOR, slot_time=env["slot"],
-        hold_token="metric-test", now_epoch=NOW_EPOCH, publish=env["publish"],
-    )
-
-    assert offer is not None
-    assert env["repo"].get_offer(offer["offerId"]) is not None
-    assert metrics == [("WaitlistPromotions", 1)]

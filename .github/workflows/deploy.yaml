@@ -573,6 +573,7 @@ jobs:
               WaitlistQueueArn="${{ needs.deploy-messaging.outputs.waitlist_queue_arn }}" \
               PatientTopicArn="${{ needs.deploy-messaging.outputs.patient_topic_arn }}" \
               DoctorTopicArn="${{ needs.deploy-messaging.outputs.doctor_topic_arn }}" \
+              AlarmTopicArn="${{ needs.deploy-messaging.outputs.alarms_topic_arn }}" \
               WaitlistTableName=medislot-dev-waitlist \
               HoldOffersTableName=medislot-dev-hold-offers \
               DispatchLogTableName=medislot-dev-dispatch-log \

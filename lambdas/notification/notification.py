@@ -25,6 +25,7 @@ DISPATCH_TABLE_NAME = os.environ.get("DISPATCH_LOG_TABLE_NAME", "medislot-dev-di
 PATIENT_TOPIC_ARN = os.environ.get("PATIENT_TOPIC_ARN", "")
 DOCTOR_TOPIC_ARN = os.environ.get("DOCTOR_TOPIC_ARN", "")
 DISPATCH_TTL_SECONDS = 7 * 24 * 60 * 60
+ALARM_DISPATCH_TTL_SECONDS = 30 * 24 * 60 * 60
 
 _log = None
 _sns = None
@@ -201,7 +202,131 @@ def get_log():
     return _log
 
 
+def _active_doctors():
+    """Return registered email recipients for operational alarm notifications."""
+    connection = appt.connect_db()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """SELECT doctor_id, email, first_name, last_name
+                     FROM doctors
+                    WHERE profile_status = 'ACTIVE'
+                      AND email IS NOT NULL AND TRIM(email) <> ''
+                    ORDER BY doctor_id"""
+            )
+            return cursor.fetchall() or []
+    finally:
+        connection.close()
+
+
+def _alarm_text(alarm):
+    name = alarm.get("AlarmName") or "MediSlot CloudWatch alarm"
+    state = alarm.get("NewStateValue") or alarm.get("StateValue") or "UNKNOWN"
+    reason = alarm.get("NewStateReason") or alarm.get("StateReason") or "No state reason was provided."
+    description = alarm.get("AlarmDescription") or ""
+    region = alarm.get("Region") or REGION
+    changed = alarm.get("StateChangeTime") or "Unknown"
+    metric = alarm.get("Trigger") or {}
+    metric_name = metric.get("MetricName")
+    namespace = metric.get("Namespace")
+    lines = [
+        "MediSlot operational alert",
+        "",
+        f"Alarm: {name}",
+        f"State: {state}",
+        f"Description: {description or 'Not provided'}",
+        f"Reason: {reason}",
+        f"Metric: {namespace}/{metric_name}" if namespace or metric_name else "Metric: See CloudWatch alarm details",
+        f"Region: {region}",
+        f"State changed at: {changed}",
+    ]
+    alarm_arn = alarm.get("AlarmArn")
+    if alarm_arn:
+        lines.extend(["", f"Open in AWS CloudWatch: https://{region}.console.aws.amazon.com/cloudwatch/home?region={region}#alarmsV2:alarm/{name}"])
+    lines.extend(["", "This is an automated MediSlot system alert. Please review the CloudWatch alarm and follow the operational runbook."])
+    return name, state, "\n".join(lines)
+
+
+def dispatch_alarm(alarm, *, doctors=None, dispatch_log=None, publish=None, now_epoch=None):
+    """Email CloudWatch alarm state changes to every active doctor's registered email."""
+    state = str(alarm.get("NewStateValue") or alarm.get("StateValue") or "UNKNOWN").upper()
+    if state not in {"ALARM", "OK"}:
+        logger.info("Skipping CloudWatch alarm state=%s alarm=%s", state, alarm.get("AlarmName"))
+        return 0
+
+    doctors = _active_doctors() if doctors is None else doctors
+    dispatch_log = dispatch_log or get_log()
+    now_epoch = int(time.time()) if now_epoch is None else int(now_epoch)
+    publish = publish or _publish_alarm_email
+    alarm_name, state, body = _alarm_text(alarm)
+    identity = "|".join((
+        str(alarm.get("AlarmArn") or alarm_name),
+        state,
+        str(alarm.get("StateChangeTime") or alarm.get("StateUpdatedTimestamp") or "unknown"),
+    ))
+    sent = 0
+    for doctor in doctors:
+        email = sns_email.normalise_email(doctor.get("email"))
+        doctor_id = doctor.get("doctor_id")
+        if not email or doctor_id is None:
+            continue
+        dispatch_id = f"CLOUDWATCH#{identity}#DOCTOR#{int(doctor_id)}"
+        if not dispatch_log.claim(dispatch_id, now_epoch, now_epoch + ALARM_DISPATCH_TTL_SECONDS):
+            continue
+        try:
+            publish(email, alarm_name, state, body)
+            dispatch_log.mark_sent(dispatch_id)
+            sent += 1
+        except Exception:
+            release = getattr(dispatch_log, "release_claim", None)
+            if release:
+                release(dispatch_id)
+            raise
+
+    if sent:
+        logger.info("CloudWatch alarm email dispatched alarm=%s state=%s doctor_count=%s", alarm_name, state, sent)
+    else:
+        logger.warning("No active doctor email recipients for CloudWatch alarm=%s", alarm_name)
+    return sent
+
+
+def _publish_alarm_email(email, alarm_name, state, body):
+    """Publish through the filtered doctor SNS topic; no manual email entry is needed."""
+    global _sns
+    if not DOCTOR_TOPIC_ARN:
+        raise RuntimeError("DOCTOR_TOPIC_ARN is not configured for alarm email delivery")
+    if _sns is None:
+        _sns = boto3.client("sns", region_name=REGION)
+    email = sns_email.normalise_email(email)
+    sns_email.ensure_subscription(_sns, DOCTOR_TOPIC_ARN, email, dispatch_log=get_log(), now_epoch=int(time.time()))
+    subject = f"MediSlot {state}: {alarm_name}"
+    _sns.publish(
+        TopicArn=DOCTOR_TOPIC_ARN,
+        Subject=sns_email.sns_subject(subject),
+        Message=body,
+        MessageAttributes={
+            "eventType": {"DataType": "String", "StringValue": "CloudWatchAlarm"},
+            "recipient": {"DataType": "String", "StringValue": email},
+            "role": {"DataType": "String", "StringValue": "doctor"},
+        },
+    )
+    logger.info("CloudWatch alarm email published alarm=%s state=%s recipient=%s", alarm_name, state, email)
+
+
 def lambda_handler(event, context):
+    # CloudWatch alarm SNS notifications arrive directly through an SNS trigger.
+    sns_records = [record for record in event.get("Records", []) if "Sns" in record]
+    if sns_records:
+        for record in sns_records:
+            try:
+                alarm = json.loads(record["Sns"].get("Message") or "{}")
+                dispatch_alarm(alarm)
+            except Exception:
+                logger.exception("CloudWatch alarm email dispatch failed")
+                raise
+        return {"alarms_processed": len(sns_records)}
+
+    # Appointment/waitlist notifications continue to arrive through SQS.
     failures = []
     for record in event.get("Records", []):
         try:

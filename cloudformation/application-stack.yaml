@@ -106,6 +106,9 @@ Parameters:
     Type: String
   DoctorTopicArn:
     Type: String
+  AlarmTopicArn:
+    Type: String
+    Description: SNS topic that receives CloudWatch alarm state changes
 Resources:
 
   # API Gateway account-level role for publishing execution logs.
@@ -885,6 +888,25 @@ Resources:
       BatchSize: 10
       FunctionResponseTypes:
         - ReportBatchItemFailures
+
+  # CloudWatch alarms are forwarded to the same notification Lambda. It looks
+  # up ACTIVE doctors in RDS and emails each registered address via the filtered
+  # doctor SNS topic (the same one-time SNS confirmation used for app emails).
+  AlarmTopicInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref NotificationLambda
+      Action: lambda:InvokeFunction
+      Principal: sns.amazonaws.com
+      SourceArn: !Ref AlarmTopicArn
+
+  AlarmTopicSubscription:
+    Type: AWS::SNS::Subscription
+    DependsOn: AlarmTopicInvokePermission
+    Properties:
+      TopicArn: !Ref AlarmTopicArn
+      Protocol: lambda
+      Endpoint: !GetAtt NotificationLambda.Arn
 
   WaitlistEventSourceMapping:
     Type: AWS::Lambda::EventSourceMapping

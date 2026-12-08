@@ -410,3 +410,66 @@ def test_login_ensures_subscription_for_existing_users(monkeypatch, fresh_sns_ca
     auth._subscribe_to_notifications("doctor", "doc@example.com", ensure=True)
     assert len(sns.subscribe_calls) == 1, "already-subscribed doctors are not re-subscribed"
     assert sns.subscribe_calls[0]["TopicArn"] == "arn:topic:doctors"
+
+
+def test_cloudwatch_alarm_is_sent_to_each_active_doctor_once():
+    log = repos.MemoryDispatchLog()
+    deliveries = []
+    alarm = {
+        "AlarmName": "medislot-dev-api-5xx-rate",
+        "AlarmArn": "arn:aws:cloudwatch:ap-southeast-2:123456789012:alarm:medislot-dev-api-5xx-rate",
+        "NewStateValue": "ALARM",
+        "NewStateReason": "5xx percent exceeded threshold",
+        "StateChangeTime": "2026-12-08T06:00:00.000+0000",
+        "Region": "ap-southeast-2",
+        "Trigger": {"Namespace": "AWS/ApiGateway", "MetricName": "5XXError"},
+    }
+    doctors = [
+        {"doctor_id": 42, "email": "doctor.one@example.com"},
+        {"doctor_id": 43, "email": "doctor.two@example.com"},
+    ]
+    publish = lambda email, name, state, body: deliveries.append((email, name, state, body))
+
+    assert notify.dispatch_alarm(alarm, doctors=doctors, dispatch_log=log, publish=publish, now_epoch=100) == 2
+    assert notify.dispatch_alarm(alarm, doctors=doctors, dispatch_log=log, publish=publish, now_epoch=101) == 0
+    assert {item[0] for item in deliveries} == {"doctor.one@example.com", "doctor.two@example.com"}
+    assert all("medislot-dev-api-5xx-rate" in item[3] for item in deliveries)
+    assert all("5xx percent exceeded threshold" in item[3] for item in deliveries)
+
+
+def test_cloudwatch_alarm_handler_accepts_sns_event(monkeypatch):
+    seen = []
+    monkeypatch.setattr(notify, "dispatch_alarm", lambda alarm: seen.append(alarm) or 1)
+    alarm = {"AlarmName": "medislot-dev-rds-cpu", "NewStateValue": "ALARM"}
+    event = {"Records": [{"Sns": {"Message": json.dumps(alarm)}}]}
+
+    assert notify.lambda_handler(event, None) == {"alarms_processed": 1}
+    assert seen == [alarm]
+
+
+def test_cloudwatch_ok_state_is_delivered_as_recovery_notification():
+    deliveries = []
+    alarm = {
+        "AlarmName": "medislot-dev-api-5xx-rate",
+        "NewStateValue": "OK",
+        "StateChangeTime": "2026-12-08T06:05:00.000+0000",
+    }
+    assert notify.dispatch_alarm(
+        alarm,
+        doctors=[{"doctor_id": 42, "email": "doctor@example.com"}],
+        dispatch_log=repos.MemoryDispatchLog(),
+        publish=lambda *args: deliveries.append(args),
+        now_epoch=200,
+    ) == 1
+    assert deliveries[0][2] == "OK"
+    assert "State: OK" in deliveries[0][3]
+
+
+def test_cloudwatch_insufficient_data_state_is_ignored():
+    assert notify.dispatch_alarm(
+        {"AlarmName": "test", "NewStateValue": "INSUFFICIENT_DATA"},
+        doctors=[{"doctor_id": 42, "email": "doctor@example.com"}],
+        dispatch_log=repos.MemoryDispatchLog(),
+        publish=lambda *_: pytest.fail("must not email for INSUFFICIENT_DATA"),
+        now_epoch=300,
+    ) == 0
