@@ -1431,7 +1431,6 @@ def delete_availability(ident):
 
 
 
-
 @bp.get("/blackouts/conflicts")
 @doctor_required
 def blackout_conflicts():
@@ -1440,12 +1439,57 @@ def blackout_conflicts():
     end_at = request.args.get("end_at_ist", "").strip()
     if not start_at or not end_at:
         return jsonify({"message": "Start and end date/time are required."}), 400
+    def parse_ist(value):
+        if not value:
+            return None
+        try:
+            parsed = value if isinstance(value, datetime) else datetime.fromisoformat(
+                str(value).replace("Z", "+00:00")
+            )
+            if parsed.tzinfo is not None:
+                parsed = parsed.astimezone(ZoneInfo("Asia/Kolkata")).replace(tzinfo=None)
+            return parsed
+        except (TypeError, ValueError):
+            return None
+
+    blackout_start = parse_ist(start_at)
+    blackout_end = parse_ist(end_at)
+    if not blackout_start or not blackout_end or blackout_end <= blackout_start:
+        return jsonify({"message": "Enter a valid blackout date and time range."}), 400
+
     try:
-        result = get(
-            "/doctors/blackouts",
-            params={"start_at_ist": start_at, "end_at_ist": end_at},
-        )
-        conflicts = result.get("conflicts", []) if isinstance(result, dict) else []
+        # Use the same appointments endpoint already used by the doctor's
+        # Appointments page. The /doctors/blackouts endpoint only lists saved
+        # blackouts; it does not accept a proposed time range for conflict lookup.
+        result = get("/appointments")
+        appointments = result.get("appointments", []) if isinstance(result, dict) else []
+        conflicts = []
+        for appointment in appointments if isinstance(appointments, list) else []:
+            status = str(appointment.get("status") or "").upper()
+            if status not in {"BOOKED", "CONFIRMED"}:
+                continue
+            appointment_start = parse_ist(
+                appointment.get("start_at_ist") or appointment.get("startAtIst")
+            )
+            appointment_end = parse_ist(
+                appointment.get("end_at_ist") or appointment.get("endAtIst")
+            )
+            if not appointment_start or not appointment_end:
+                continue
+            if appointment_start < blackout_end and appointment_end > blackout_start:
+                first = str(appointment.get("patient_first_name") or "").strip()
+                last = str(appointment.get("patient_last_name") or "").strip()
+                duration = max(0, int((appointment_end - appointment_start).total_seconds() // 60))
+                conflicts.append({
+                    "appointment_id": appointment.get("appointment_id"),
+                    "patient_name": (first + " " + last).strip() or "Patient",
+                    "start_at_ist": appointment_start.isoformat(sep=" "),
+                    "end_at_ist": appointment_end.isoformat(sep=" "),
+                    "consultation_type": appointment.get("consultation_type") or "Consultation",
+                    "duration_minutes": duration,
+                    "status": "CONFIRMED" if status == "BOOKED" else status,
+                })
+        conflicts.sort(key=lambda item: item["start_at_ist"])
         return jsonify({"conflicts": conflicts})
     except APIError as exc:
         return jsonify({"message": exc.message, "conflicts": []}), 502
@@ -1457,10 +1501,31 @@ def cancel_blackout_conflict(appointment_id):
     """Cancel a conflicting appointment through the existing booking API."""
     try:
         result = post(f"/appointments/{appointment_id}/cancel", {})
-        message = result.get("message", "Appointment cancelled.") if isinstance(result, dict) else "Appointment cancelled."
+        cancellation = result.get("cancellation", {}) if isinstance(result, dict) else {}
+        refund_amount = cancellation.get("refund_amount")
+        refund_percentage = cancellation.get("refund_percentage")
+        message = "Appointment cancelled successfully."
+        if refund_amount is not None:
+            message += f" Refund recorded: ₹{refund_amount}"
+            if refund_percentage is not None:
+                message += f" ({refund_percentage}%)."
+            else:
+                message += "."
+        if request.accept_mimetypes.best == "application/json":
+            return jsonify({"success": True, "message": message}), 200
         flash(message, "success")
     except APIError as exc:
-        flash(getattr(exc, "message", str(exc)), "error")
+        message = getattr(exc, "message", str(exc))
+        if request.accept_mimetypes.best == "application/json":
+            status = getattr(exc, "status", 502)
+            try:
+                status = int(status)
+            except (TypeError, ValueError):
+                status = 502
+            if status < 400 or status > 599:
+                status = 502
+            return jsonify({"success": False, "message": message}), status
+        flash(message, "error")
     return redirect(url_for(
         "doctor.blackouts",
         start_date=request.form.get("start_date", ""),

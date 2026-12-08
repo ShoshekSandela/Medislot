@@ -1545,41 +1545,9 @@ def availability(connection, doctor_id, method, data, item_id=None):
 
 
 @log_execution
-def blackouts(connection, doctor_id, method, data, item_id=None, query_params=None):
-    query_params = query_params or {}
+def blackouts(connection, doctor_id, method, data, item_id=None):
     with connection.cursor() as cursor:
         if method == "GET":
-            # A date/time preview is used by the doctor blackout form to show
-            # every active appointment that overlaps the proposed window.
-            preview_start = query_params.get("start_at_ist")
-            preview_end = query_params.get("end_at_ist")
-            if preview_start and preview_end:
-                if preview_end <= preview_start:
-                    return response(400, {"message": "end_at_ist must be later than start_at_ist"})
-                cursor.execute(
-                    """
-                    SELECT
-                        a.appointment_id, a.patient_id, a.hospital_id,
-                        a.consultation_type_id, a.start_at_ist, a.end_at_ist,
-                        a.status, a.reschedule_count,
-                        CONCAT_WS(' ', p.first_name, p.last_name) AS patient_name,
-                        p.email AS patient_email,
-                        ct.type_name AS consultation_type,
-                        ct.duration_minutes
-                    FROM appointments a
-                    JOIN patients p ON p.patient_id = a.patient_id
-                    JOIN consultation_types ct
-                      ON ct.consultation_type_id = a.consultation_type_id
-                    WHERE a.doctor_id = %s
-                      AND a.status IN ('BOOKED', 'CONFIRMED')
-                      AND a.start_at_ist < %s
-                      AND a.end_at_ist > %s
-                    ORDER BY a.start_at_ist, a.appointment_id
-                    """,
-                    (doctor_id, preview_end, preview_start),
-                )
-                return response(200, {"conflicts": cursor.fetchall()})
-
             cursor.execute(
                 """
                 SELECT b.*, h.hospital_name, h.branch_name
@@ -1627,27 +1595,30 @@ def blackouts(connection, doctor_id, method, data, item_id=None, query_params=No
             # already booked. The doctor must cancel those appointments first.
             cursor.execute(
                 """
-                SELECT a.appointment_id,
-                       CONCAT_WS(' ', p.first_name, p.last_name) AS patient_name,
-                       a.start_at_ist, a.end_at_ist, a.status
-                FROM appointments a
-                JOIN patients p ON p.patient_id = a.patient_id
-                WHERE a.doctor_id = %s
-                  AND a.status IN ('BOOKED', 'CONFIRMED')
-                  AND a.start_at_ist < %s
-                  AND a.end_at_ist > %s
-                ORDER BY a.start_at_ist, a.appointment_id
+                SELECT appointment_id
+                FROM appointments
+                WHERE doctor_id = %s
+                  AND status IN ('BOOKED', 'CONFIRMED')
+                  AND start_at_ist < %s
+                  AND end_at_ist > %s
+                ORDER BY start_at_ist
+                LIMIT 1
                 """,
-                (doctor_id, data["end_at_ist"], data["start_at_ist"]),
+                (
+                    doctor_id,
+                    data["end_at_ist"],
+                    data["start_at_ist"],
+                ),
             )
-            conflicts = cursor.fetchall()
-            if conflicts:
+            if cursor.fetchone():
                 connection.rollback()
                 return response(
                     409,
                     {
-                        "message": "Patients have appointments during this time. Cancel or reschedule them before adding a blackout.",
-                        "conflicts": conflicts,
+                        "message": (
+                            "Patients have appointments during this time. "
+                            "Cancel them before adding a blackout."
+                        )
                     },
                 )
 
@@ -2199,7 +2170,7 @@ def lambda_handler(event, context):
                 if resource == "availability":
                     return availability(connection, doctor_id, method, data, item_id)
                 if resource == "blackouts":
-                    return blackouts(connection, doctor_id, method, data, item_id, query_params)
+                    return blackouts(connection, doctor_id, method, data, item_id)
 
         logger.warning("No route matched method=%s path=%s", method, request_path)
         return response(404, {"message": "Route not found"})
