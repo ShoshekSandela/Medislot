@@ -104,7 +104,115 @@
 </section>
 {% elif active=='types' %}<section class="toolbar"><p class="muted">Shared consultation catalog · not owned per doctor</p><button class="btn primary" data-modal-open="type-modal">＋ Add consultation type</button></section><div class="card-grid">{% for t in types %}<article class="panel type-card"><div class="card-top"><span class="status-pill {{ 'good' if as_bool(t.is_active) else 'muted-pill' }}">{{ 'Active' if as_bool(t.is_active) else 'Inactive' }}</span><span class="muted">#{{ t.consultation_type_id }}</span></div><h2>{{ t.type_name }}</h2><p class="muted">{{ t.description or 'No description' }}</p><div class="metric-row"><div><strong>{{ t.duration_minutes }} min</strong><small>Duration</small></div><div><strong>{{ money(t.consultation_fee) }}</strong><small>Fee</small></div><div><strong>{{ t.capacity }}</strong><small>Capacity</small></div></div><div class="card-actions"><button class="btn secondary small-btn" data-edit-type='{{ t|tojson }}'>Edit</button>{% if as_bool(t.is_active) %}<form method="post" action="{{ url_for('doctor.deactivate_type',ident=t.consultation_type_id) }}" data-confirm="Deactivate this consultation type?"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn danger-ghost small-btn">Deactivate</button></form>{% endif %}</div></article>{% else %}<div class="empty-state"><div class="empty-icon">▤</div><h3>No consultation types returned</h3><p>Check the API response or create a type if the catalog is empty.</p></div>{% endfor %}</div><dialog class="modal" id="type-modal"><form method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="consultation_type_id" id="type-id"><div class="modal-head"><h2 id="type-modal-title">New consultation type</h2><button type="button" class="icon-button" data-modal-close>×</button></div><label>Type name<input name="type_name" id="type-name" required></label><div class="field-row"><label>Duration (minutes)<input type="number" name="duration_minutes" id="type-duration" min="1" max="120" required></label><label>Fee (₹)<input type="number" name="consultation_fee" id="type-fee" min="0" max="9000" step="0.01" required></label></div><label id="capacity-wrap">Default capacity (2–10 for Health Camp)<input type="number" name="capacity" id="type-capacity" min="1" max="10" step="1" value="1" required><small class="muted capacity-hint" id="capacity-hint">Patients per slot. Standard consultations use 1; 2–10 is allowed for “Health Camp Session”.</small></label><label>Description<textarea name="description" id="type-description"></textarea></label><label class="check-label"><input type="checkbox" name="is_active" id="type-active" checked> Active</label><div class="modal-actions"><button type="button" class="btn secondary" data-modal-close>Cancel</button><button class="btn primary">Save type</button></div></form></dialog>
 {% elif active=='availability' %}<div class="toolbar"><p class="muted">Weekly windows · Sunday is day 0</p><button class="btn primary" data-modal-open="availability-modal">＋ Add window</button></div><div class="week-grid">{% for day in days %}<section class="week-day"><h3>{{ day[:3] }}</h3>{% for a in availability if a.day_of_week|int==loop.index0 %}{% set t=types|selectattr('consultation_type_id','equalto',a.consultation_type_id)|first %}<div class="availability-block"><strong>{{ t.type_name if t else 'Type #'~a.consultation_type_id }}</strong><span>{{ time_display(a.start_time) }} – {{ time_display(a.end_time) }}</span><small>{{ a.hospital_name or 'Assigned hospital' }}{% if a.branch_name %} · {{ a.branch_name }}{% endif %} · {{ 'Active' if as_bool(a.is_active) else 'Inactive' }}</small><div class="inline-actions"><button type="button" class="text-button" data-edit-availability='{{ a|tojson }}'>Edit</button><form method="post" action="{{ url_for('doctor.delete_availability',ident=a.availability_id) }}" data-confirm="Delete this availability window?"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="text-button danger-text">Delete</button></form></div></div>{% else %}<p class="day-empty">No windows</p>{% endfor %}</section>{% endfor %}</div><dialog class="modal" id="availability-modal"><form method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="availability_id" id="availability-id"><div class="modal-head"><h2 id="availability-modal-title">Add availability window</h2><button type="button" class="icon-button" data-modal-close>×</button></div><p class="muted">Availability will be created for your assigned hospital.</p><label>Consultation type<select name="consultation_type_id" required>{% for t in types if as_bool(t.is_active) %}<option value="{{ t.consultation_type_id }}">{{ t.type_name }}</option>{% endfor %}</select></label><label>Day<select name="day_of_week">{% for d in days %}<option value="{{ loop.index0 }}">{{ d }}</option>{% endfor %}</select></label><div class="field-row"><label>Start time<input type="time" name="start_time" required></label><label>End time<input type="time" name="end_time" required></label></div><div class="field-row"><label>Effective from<input type="date" name="effective_from" value="{{ today }}" required></label><label>Effective until (optional)<input type="date" name="effective_until"></label></div><label class="check-label"><input type="checkbox" name="is_active" checked> Active</label><div class="modal-actions"><button type="button" class="btn secondary" data-modal-close>Cancel</button><button class="btn primary">Save window</button></div></form></dialog>
-{% elif active=='blackouts' %}<section class="panel"><h2>Add blackout</h2><form method="post" class="form-grid"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><p class="muted">This blackout will apply to your assigned hospital.</p><label>Reason (optional)<input name="reason" maxlength="255"></label><label>Start date<input type="date" name="start_date" required></label><label>End date<input type="date" name="end_date"><small>For weekly repeats, this is the last date to include.</small></label><label class="check-label"><input type="checkbox" name="repeat_weekly"> Repeat every week on the start weekday</label><label class="check-label"><input type="checkbox" name="full_day" data-full-day> Full day(s)</label><div class="field-row time-fields"><label>Start time<input type="time" name="start_time" value="09:00"></label><label>End time<input type="time" name="end_time" value="17:00"></label></div><div class="form-actions"><button class="btn primary">Add blackout</button></div></form></section><div class="panel-list">{% for b in blackouts %}<article class="panel blackout-row {{ 'past' if b.end_at_ist < now_ist else '' }}"><div><h3>{{ b.reason or 'Unavailable' }}</h3><p>{{ b.start_at_ist }} → {{ b.end_at_ist }}</p><small>{{ b.hospital_name or 'Assigned hospital' }}{% if b.branch_name %} · {{ b.branch_name }}{% endif %}</small></div><form method="post" action="{{ url_for('doctor.delete_blackout',ident=b.blackout_id) }}" data-confirm="Delete this blackout?"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn danger-ghost small-btn">Delete</button></form></article>{% else %}<div class="empty-state"><div class="empty-icon">▣</div><h3>No blackouts scheduled</h3><p>Add a blackout to suppress generated slots during time away.</p></div>{% endfor %}</div>
+{% elif active=='blackouts' %}
+<section class="panel blackout-form-panel">
+ <h2>Add blackout</h2>
+ <form method="post" class="form-grid" id="blackout-form">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <p class="muted">This blackout will apply to your assigned hospital. Select dates and times to check for existing patient appointments.</p>
+  <label>Reason (optional)<input name="reason" maxlength="255"></label>
+  <label>Start date<input type="date" name="start_date" id="blackout-start-date" value="{{ request.args.get('start_date','') }}" required></label>
+  <label>End date<input type="date" name="end_date" id="blackout-end-date" value="{{ request.args.get('end_date','') }}"><small>For weekly repeats, this is the last date to include.</small></label>
+  <label class="check-label"><input type="checkbox" name="repeat_weekly" id="blackout-repeat"> Repeat every week on the start weekday</label>
+  <label class="check-label"><input type="checkbox" name="full_day" id="blackout-full-day" data-full-day> Full day(s)</label>
+  <div class="field-row time-fields" id="blackout-time-fields">
+   <label>Start time<input type="time" name="start_time" id="blackout-start-time" value="09:00"></label>
+   <label>End time<input type="time" name="end_time" id="blackout-end-time" value="17:00"></label>
+  </div>
+  <div id="blackout-conflicts" class="blackout-conflicts" hidden aria-live="polite"></div>
+  <div class="form-actions"><button class="btn primary" id="blackout-submit" disabled>Add blackout</button></div>
+ </form>
+</section>
+<div class="panel-list">{% for b in blackouts %}<article class="panel blackout-row {{ 'past' if b.end_at_ist < now_ist else '' }}"><div><h3>{{ b.reason or 'Unavailable' }}</h3><p>{{ b.start_at_ist }} → {{ b.end_at_ist }}</p><small>{{ b.hospital_name or 'Assigned hospital' }}{% if b.branch_name %} · {{ b.branch_name }}{% endif %}</small></div><form method="post" action="{{ url_for('doctor.delete_blackout',ident=b.blackout_id) }}" data-confirm="Delete this blackout?"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn danger-ghost small-btn">Delete</button></form></article>{% else %}<div class="empty-state"><div class="empty-icon">▣</div><h3>No blackouts scheduled</h3><p>Add a blackout to suppress generated slots during time away.</p></div>{% endfor %}</div>
+<style>
+.blackout-conflicts{margin-top:18px;border:1px solid #d99a35;border-radius:14px;padding:16px;background:rgba(217,154,53,.10)}
+.blackout-conflicts.is-clear{border-color:#299b78;background:rgba(41,155,120,.09)}
+.blackout-conflicts h3{margin:0 0 6px}.blackout-conflicts p{margin:4px 0 12px;color:var(--muted,#9db0bd)}
+.blackout-conflict-table{width:100%;border-collapse:collapse;min-width:720px}.blackout-conflict-table th,.blackout-conflict-table td{padding:11px 10px;text-align:left;border-bottom:1px solid rgba(255,255,255,.10);vertical-align:middle}
+.blackout-conflict-wrap{overflow-x:auto}.blackout-conflict-actions{display:flex;gap:8px;align-items:center}.blackout-conflict-actions form{margin:0}
+.blackout-conflict-actions .btn{white-space:nowrap}.blackout-conflict-status{display:inline-block;border-radius:20px;padding:5px 10px;background:rgba(55,160,110,.2);color:#a7e6c2;font-size:.78rem;font-weight:700}
+</style>
+<script>
+(() => {
+ const form=document.getElementById('blackout-form');
+ if(!form) return;
+ const startDate=document.getElementById('blackout-start-date');
+ const endDate=document.getElementById('blackout-end-date');
+ const startTime=document.getElementById('blackout-start-time');
+ const endTime=document.getElementById('blackout-end-time');
+ const fullDay=document.getElementById('blackout-full-day');
+ const repeat=document.getElementById('blackout-repeat');
+ const timeFields=document.getElementById('blackout-time-fields');
+ const panel=document.getElementById('blackout-conflicts');
+ const submit=document.getElementById('blackout-submit');
+ const csrf=form.querySelector('[name="csrf_token"]').value;
+ let requestNumber=0;
+ const escapeHtml=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+ const fmtDate=value=>value?value.slice(0,10):'';
+ const fmtTime=value=>{if(!value)return '';const d=new Date(String(value).replace(' ','T')+'+05:30');return d.toLocaleTimeString('en-IN',{hour:'2-digit',minute:'2-digit',hour12:true,timeZone:'Asia/Kolkata'});};
+ const windowFor=(day,isFull)=>{
+   const next=new Date(day+'T00:00:00'); next.setDate(next.getDate()+1);
+   const nextDay=next.getFullYear()+'-'+String(next.getMonth()+1).padStart(2,'0')+'-'+String(next.getDate()).padStart(2,'0');
+   return {start:day+' '+(isFull?'00:00:00':startTime.value+':00'),end:(isFull?nextDay+' 00:00:00':day+' '+endTime.value+':00')};
+ };
+ async function fetchConflicts(start,end){
+   const params=new URLSearchParams({start_at_ist:start,end_at_ist:end});
+   const response=await fetch('{{ url_for("doctor.blackout_conflicts") }}?'+params.toString(),{headers:{'Accept':'application/json'}});
+   if(!response.ok) throw new Error('Could not check appointments. Please try again.');
+   return (await response.json()).conflicts||[];
+ }
+ function render(conflicts,loading=false,error=''){
+   if(loading){panel.hidden=false;panel.className='blackout-conflicts';panel.innerHTML='<strong>Checking appointments…</strong>';submit.disabled=true;return;}
+   panel.hidden=false;
+   if(error){panel.className='blackout-conflicts';panel.innerHTML='<strong>Unable to verify conflicts</strong><p>'+escapeHtml(error)+'</p>';submit.disabled=true;return;}
+   if(conflicts.length===0){
+     panel.className='blackout-conflicts is-clear';
+     panel.innerHTML='<h3>✓ No conflicting appointments</h3><p>No active patient bookings overlap this blackout period. You can add the blackout.</p>';
+     submit.disabled=false;return;
+   }
+   panel.className='blackout-conflicts';
+   panel.innerHTML='<h3>⚠ '+conflicts.length+' appointment(s) conflict with this time</h3><p>Cancel these appointments before adding the blackout. The blackout will remain blocked until every conflict is resolved.</p><div class="blackout-conflict-wrap"><table class="blackout-conflict-table"><thead><tr><th>Appointment</th><th>Patient</th><th>Date &amp; time</th><th>Consultation</th><th>Status</th><th>Action</th></tr></thead><tbody>'+
+    conflicts.map(a=>'<tr><td>#'+escapeHtml(a.appointment_id)+'</td><td>'+escapeHtml(a.patient_name||'Patient')+'</td><td>'+escapeHtml(fmtDate(a.start_at_ist))+'<br>'+escapeHtml(fmtTime(a.start_at_ist))+' – '+escapeHtml(fmtTime(a.end_at_ist))+' IST</td><td>'+escapeHtml(a.consultation_type||'Consultation')+'<br><small>'+escapeHtml(a.duration_minutes||'')+' min</small></td><td><span class="blackout-conflict-status">'+escapeHtml(a.status)+'</span></td><td><div class="blackout-conflict-actions"><form method="post" action="/doctor/blackouts/conflicts/'+encodeURIComponent(a.appointment_id)+'/cancel" onsubmit="return confirm(\'Cancel this appointment? Existing cancellation and refund rules will apply.\')"><input type="hidden" name="csrf_token" value="'+escapeHtml(csrf)+'"><input type="hidden" name="start_date" value="'+escapeHtml(startDate.value)+'"><input type="hidden" name="end_date" value="'+escapeHtml(endDate.value||startDate.value)+'"><button class="btn danger-ghost small-btn" type="submit">Cancel appointment</button></form></div></td></tr>').join('')+
+    '</tbody></table></div>';
+   submit.disabled=true;
+ }
+ async function check(){
+   const id=++requestNumber;
+   if(!startDate.value){panel.hidden=true;submit.disabled=true;return;}
+   if(!fullDay.checked&&(!startTime.value||!endTime.value||endTime.value<=startTime.value)){
+     render([],false,'Enter a valid time range. End time must be later than start time.');return;
+   }
+   const endDay=endDate.value||startDate.value;
+   if(endDay<startDate.value){render([],false,'End date must be on or after the start date.');return;}
+   if((new Date(endDay+'T00:00:00')-new Date(startDate.value+'T00:00:00'))/86400000>90){render([],false,'Blackout date range cannot exceed 90 days.');return;}
+   render([],true);
+   try{
+     let all=[];
+     if(repeat.checked){
+       let day=new Date(startDate.value+'T00:00:00'),last=new Date(endDay+'T00:00:00');
+       while(day<=last){
+         const d=day.getFullYear()+'-'+String(day.getMonth()+1).padStart(2,'0')+'-'+String(day.getDate()).padStart(2,'0');
+         const w=windowFor(d,fullDay.checked);all=all.concat(await fetchConflicts(w.start,w.end));day.setDate(day.getDate()+7);
+       }
+     }else{
+       let w;
+       if(fullDay.checked){
+         const next=new Date(endDay+'T00:00:00');next.setDate(next.getDate()+1);
+         const nd=next.getFullYear()+'-'+String(next.getMonth()+1).padStart(2,'0')+'-'+String(next.getDate()).padStart(2,'0');
+         w={start:startDate.value+' 00:00:00',end:nd+' 00:00:00'};
+       }else w={start:startDate.value+' '+startTime.value+':00',end:endDay+' '+endTime.value+':00'};
+       all=await fetchConflicts(w.start,w.end);
+     }
+     if(id!==requestNumber)return;
+     const unique=new Map(all.map(a=>[String(a.appointment_id),a]));
+     render([...unique.values()]);
+   }catch(e){if(id===requestNumber)render([],false,e.message);}
+ }
+ [startDate,endDate,startTime,endTime,fullDay,repeat].forEach(el=>el.addEventListener('change',()=>{timeFields.hidden=fullDay.checked;check();}));
+ timeFields.hidden=fullDay.checked;
+ if(startDate.value) check();
+})();
+</script>
 {% elif active=='schedule' %}
 <section class="schedule-toolbar-panel">
  <div class="schedule-toolbar-top">

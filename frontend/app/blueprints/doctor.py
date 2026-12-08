@@ -2,7 +2,7 @@ from flask import (
 
     Blueprint, render_template, request, redirect, url_for,
 
-    flash, session, current_app, abort
+    flash, session, current_app, abort, jsonify
 
 )
 
@@ -1429,6 +1429,43 @@ def delete_availability(ident):
 
 
 
+
+
+
+@bp.get("/blackouts/conflicts")
+@doctor_required
+def blackout_conflicts():
+    """Return active appointments overlapping a proposed blackout window."""
+    start_at = request.args.get("start_at_ist", "").strip()
+    end_at = request.args.get("end_at_ist", "").strip()
+    if not start_at or not end_at:
+        return jsonify({"message": "Start and end date/time are required."}), 400
+    try:
+        result = get(
+            "/doctors/blackouts",
+            params={"start_at_ist": start_at, "end_at_ist": end_at},
+        )
+        conflicts = result.get("conflicts", []) if isinstance(result, dict) else []
+        return jsonify({"conflicts": conflicts})
+    except APIError as exc:
+        return jsonify({"message": exc.message, "conflicts": []}), 502
+
+
+@bp.post("/blackouts/conflicts/<int:appointment_id>/cancel")
+@doctor_required
+def cancel_blackout_conflict(appointment_id):
+    """Cancel a conflicting appointment through the existing booking API."""
+    try:
+        result = post(f"/appointments/{appointment_id}/cancel", {})
+        message = result.get("message", "Appointment cancelled.") if isinstance(result, dict) else "Appointment cancelled."
+        flash(message, "success")
+    except APIError as exc:
+        flash(getattr(exc, "message", str(exc)), "error")
+    return redirect(url_for(
+        "doctor.blackouts",
+        start_date=request.form.get("start_date", ""),
+        end_date=request.form.get("end_date", ""),
+    ))
 
 @bp.route("/blackouts", methods=["GET", "POST"])
 
