@@ -153,7 +153,7 @@ def normalise_slot_time(value):
     return parsed.isoformat(timespec="seconds"), parsed.replace(tzinfo=None)
 
 
-def emit_metric(name, value=1, dimensions=None):
+def emit_metric(name, value=1, dimensions=None, unit="Count"):
     try:
         metric_dimensions = [{"Name": "Environment", "Value": ENVIRONMENT}]
         for key, item in (dimensions or {}).items():
@@ -164,7 +164,7 @@ def emit_metric(name, value=1, dimensions=None):
                 "MetricName": name,
                 "Dimensions": metric_dimensions,
                 "Value": float(value),
-                "Unit": "Count",
+                "Unit": unit,
             }],
         )
     except Exception:
@@ -231,6 +231,7 @@ def reserve_slot(doctor_id, slot_time):
         revision = int(slot.get("seatRevision", 0) or 0)
         if capacity < 1 or booked + held >= capacity:
             emit_metric("BookingConflictRetries", retries)
+            emit_metric("BookingsRejectedFull", 1)
             raise ApiError(409, "This appointment slot is full")
 
         next_booked = booked + 1
@@ -287,6 +288,7 @@ def reserve_slot(doctor_id, slot_time):
     emit_metric("BookingConflictRetries", retries)
     latest = get_slot(doctor_id, slot_time)
     if booked_count_value(latest.get("bookedCount", 0)) >= int(latest.get("capacity", 1)):
+        emit_metric("BookingsRejectedFull", 1)
         raise ApiError(409, "This appointment slot is full")
     raise ApiError(409, "Booking could not be completed due to concurrent requests. Please retry.")
 
@@ -848,6 +850,15 @@ def book_appointment(event, patient_id, request_id):
             # RDS is the system of record. A replay can recover this appointment
             # from appointments.idempotency_key if this status write fails.
             logger.exception("Could not mark idempotency record COMPLETE key=%s", idem_key)
+        # Publish business metrics only after the RDS booking has committed.
+        emit_metric("AppointmentsBooked", 1)
+        capacity = max(1, int(slot.get("capacity", 1)))
+        booked_after_reservation = booked_count_value(slot.get("bookedCount", 0)) + 1
+        emit_metric(
+            "SlotUtilisationPercent",
+            min(100.0, (booked_after_reservation / capacity) * 100.0),
+            unit="Percent",
+        )
         publish_event("AppointmentBooked", appointment)
         logger.info(
             "APPOINTMENT BOOKED appointment_id=%s patient_id=%s doctor_id=%s slot_id=%s conflict_retries=%s",
@@ -1041,6 +1052,7 @@ def cancel_appointment(appointment_id, caller_id, role):
             "CancellationsByTier", 1,
             {"Tier": tier["name"], "CancellationType": cancellation_type},
         )
+        emit_metric("RefundAmountTotal", float(refund_amount), {"Currency": "INR"}, unit="None")
     # Re-publishing on a retry is intentional: consumers should be idempotent.
     # It allows recovery when the first invocation committed cancellation but
     # failed before publishing the events.
@@ -1206,6 +1218,10 @@ def cancel_doctor_slot(event, doctor_id):
             emit_metric("CancellationsByTier", 1, {
                 "Tier": "DOCTOR_FULL", "CancellationType": "DOCTOR",
             })
+            emit_metric(
+                "RefundAmountTotal", float(Decimal(str(item.get("refund_amount", "0.00")))),
+                {"Currency": "INR"}, unit="None",
+            )
         publish_event("AppointmentCancelled", detail)
 
     publish_event("SlotSeatFreed", {

@@ -46,8 +46,35 @@ def lambda_handler(event, context):
     finally:
         connection.close()
 
+    # Calculate the actual no-show percentage among appointments whose
+    # scheduled end plus the grace period has elapsed. Cancelled appointments
+    # are excluded; COMPLETED and NO_SHOW are the terminal attendance outcomes.
+    metric_connection = None
+    try:
+        metric_connection = appt.connect_db()
+        with metric_connection.cursor() as cursor:
+            cursor.execute(
+                """SELECT COUNT(*) AS total_count,
+                          SUM(CASE WHEN status = 'NO_SHOW' THEN 1 ELSE 0 END) AS no_show_count
+                   FROM appointments
+                   WHERE end_at_ist <= DATE_SUB(NOW(), INTERVAL %s MINUTE)
+                     AND status IN ('COMPLETED', 'NO_SHOW')""",
+                (grace_minutes,),
+            )
+            aggregate_rows = cursor.fetchall() or []
+            totals = aggregate_rows[0] if aggregate_rows else {}
+        total_count = int(totals.get("total_count") or 0)
+        no_show_count = int(totals.get("no_show_count") or 0)
+        no_show_rate = (no_show_count / total_count * 100.0) if total_count else 0.0
+        appt.emit_metric("NoShowRate", no_show_rate, unit="Percent")
+    except Exception:
+        # A monitoring query must never prevent no-show events from being sent.
+        logger.exception("Could not calculate NoShowRate metric")
+    finally:
+        if metric_connection:
+            metric_connection.close()
+
     if marked_rows:
-        appt.emit_metric("NoShowRate", len(marked_rows))
         for row in marked_rows:
             appt.publish_event("AppointmentNoShow", {
                 "appointment_id": int(row["appointment_id"]),
