@@ -53,7 +53,7 @@ def app(tmp_path, monkeypatch):
             return FakeResponse(200, {"appointment": {
                 "appointment_id": 124, "doctor_id": 9, "consultation_type_id": 1,
                 "slot_id": "9#1#1#2026-11-24T10:00:00+05:30",
-                "start_at_ist": "2026-11-24T10:00:00+05:30",
+                "start_at_ist": "2099-12-01T10:00:00+05:30",
                 "status": "CONFIRMED", "doctor_first_name": "Test", "reschedule_count": 2
             }})
         if path.endswith("/appointments/123") and method == "GET":
