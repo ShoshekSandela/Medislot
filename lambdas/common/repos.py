@@ -48,6 +48,30 @@ class DynamoWaitlistRepo:
         )
         return sorted(response.get("Items", []), key=lambda item: item["joinedAt"])
 
+    def entries_for_slot(self, slot_id):
+        rows, kwargs = [], {"IndexName": "slot-queue-index",
+                            "KeyConditionExpression": Key("slotId").eq(slot_id)}
+        while True:
+            response = self.waitlist.query(**kwargs)
+            rows.extend(response.get("Items", []))
+            key = response.get("LastEvaluatedKey")
+            if not key:
+                break
+            kwargs["ExclusiveStartKey"] = key
+        return rows
+
+    def pending_offers_for_slot(self, slot_id):
+        rows, kwargs = [], {"IndexName": "slot-status-index",
+                            "KeyConditionExpression": Key("slotId").eq(slot_id) & Key("offerStatus").eq("PENDING")}
+        while True:
+            response = self.offers.query(**kwargs)
+            rows.extend(response.get("Items", []))
+            key = response.get("LastEvaluatedKey")
+            if not key:
+                break
+            kwargs["ExclusiveStartKey"] = key
+        return rows
+
     def set_waitlist_status(self, patient_id, sort_key, expect, new):
         try:
             self.waitlist.update_item(
@@ -140,6 +164,15 @@ class MemoryWaitlistRepo:
             rows = [dict(v) for v in self.waitlist.values()
                     if v["slotId"] == slot_id and v["status"] == "WAITING"]
         return sorted(rows, key=lambda item: item["joinedAt"])
+
+    def entries_for_slot(self, slot_id):
+        with self.lock:
+            return [dict(v) for v in self.waitlist.values() if v["slotId"] == slot_id]
+
+    def pending_offers_for_slot(self, slot_id):
+        with self.lock:
+            return [dict(v) for v in self.offers.values()
+                    if v.get("slotId") == slot_id and v.get("offerStatus") == "PENDING"]
 
     def set_waitlist_status(self, patient_id, sort_key, expect, new):
         with self.lock:

@@ -150,9 +150,31 @@ def leave(patient_id, slot_id):
     raise appt.ApiError(404, "You are not on the waitlist for this slot")
 
 
+def cancel_for_doctor_slot(slot_id, *, repo=None):
+    """Remove every active waitlist entry and invalidate pending offers for a doctor-cancelled slot."""
+    repo = repo or get_repo()
+    cancelled_entries = 0
+    cancelled_offers = 0
+    for entry in repo.entries_for_slot(slot_id):
+        status = str(entry.get("status", "")).upper()
+        if status in ACTIVE and repo.set_waitlist_status(
+            entry["patientId"], entry["waitlistSortKey"], status, "CANCELLED_BY_DOCTOR"
+        ):
+            cancelled_entries += 1
+    for offer in repo.pending_offers_for_slot(slot_id):
+        if repo.set_offer_status(offer["offerId"], "PENDING", "CANCELLED"):
+            cancelled_offers += 1
+    return {"removed_waitlists": cancelled_entries, "cancelled_offers": cancelled_offers}
+
+
 def list_for_patient(patient_id):
     repo = get_repo()
-    entries = sorted(repo.waitlist_for_patient(patient_id), key=lambda e: e["joinedAt"])
+    # Only active entries are shown. Doctor-cancelled entries remain in DynamoDB
+    # as audit history but disappear from the patient's active Waitlist page.
+    entries = sorted(
+        [e for e in repo.waitlist_for_patient(patient_id) if e.get("status") in ACTIVE],
+        key=lambda e: e["joinedAt"],
+    )
     result = []
     for entry in entries:
         view = {k: entry[k] for k in ("slotId", "doctorId", "slotTime", "joinedAt", "status")}

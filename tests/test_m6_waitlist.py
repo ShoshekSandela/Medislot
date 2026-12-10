@@ -404,20 +404,23 @@ def test_accepting_offer_that_overlaps_another_doctors_appointment_is_allowed(mo
     assert not any("a.start_at_ist < %s AND a.end_at_ist > %s" in s for s in executed)
 
 
-def test_blackout_does_not_promote_or_remove_waiting_patients(env):
-    join_patients(env, [101, 102])
-    free_the_seat(env)
-    item = env["store"].items[MemorySlotStore._k(key_for(env["slot"]))]
-    item["status"] = "BLACKOUT"
-    item["isBlackout"] = True
-
-    offer = ho.issue_for_freed_seat(
-        freed_detail(env), repo=env["repo"], store=env["store"],
-        now_epoch=NOW_EPOCH, publish=env["publish"]
+def test_doctor_cancelled_slot_removes_waitlist_and_invalidates_pending_offer(env):
+    join_patients(env, [31, 32])
+    first = env["repo"].waiting_for_slot(env["slot_id"])[0]
+    assert env["repo"].set_waitlist_status(
+        first["patientId"], first["waitlistSortKey"], "WAITING", "OFFERED"
     )
+    env["repo"].put_offer({
+        "offerId": "offer-doctor-cancel", "patientId": first["patientId"],
+        "slotId": env["slot_id"], "offerStatus": "PENDING",
+        "waitlistSortKey": first["waitlistSortKey"], "expiresAt": NOW_EPOCH + 900,
+    })
 
-    assert offer is None
-    assert env["repo"].waiting_for_slot(env["slot_id"])
-    assert [row["patientId"] for row in env["repo"].waiting_for_slot(env["slot_id"])] == ["101", "102"]
-    assert all(row["status"] == "WAITING" for row in env["repo"].waiting_for_slot(env["slot_id"]))
-    assert env["store"].get(key_for(env["slot"]))["heldCount"] == 0
+    result = wl.cancel_for_doctor_slot(env["slot_id"], repo=env["repo"])
+
+    assert result == {"removed_waitlists": 2, "cancelled_offers": 1}
+    assert all(e["status"] == "CANCELLED_BY_DOCTOR"
+               for e in env["repo"].entries_for_slot(env["slot_id"]))
+    assert env["repo"].get_offer("offer-doctor-cancel")["offerStatus"] == "CANCELLED"
+    assert wl.list_for_patient(31) == []
+    assert wl.list_for_patient(32) == []

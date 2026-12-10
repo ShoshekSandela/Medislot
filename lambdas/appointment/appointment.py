@@ -1174,7 +1174,7 @@ def cancel_doctor_slot(event, doctor_id):
         if already_finalized:
             slots_table.update_item(
                 Key={"doctorId": str(doctor_id), "slotTime": slot_time},
-                UpdateExpression="SET #booked = :zero",
+                UpdateExpression="SET #booked = :zero, heldCount = :zero",
                 ConditionExpression="#status = :cancelled",
                 ExpressionAttributeNames={
                     "#status": "status", "#booked": "bookedCount",
@@ -1184,7 +1184,7 @@ def cancel_doctor_slot(event, doctor_id):
         else:
             slots_table.update_item(
                 Key={"doctorId": str(doctor_id), "slotTime": slot_time},
-                UpdateExpression="SET #status = :cancelled, #booked = :zero",
+                UpdateExpression="SET #status = :cancelled, #booked = :zero, heldCount = :zero",
                 ConditionExpression="#status = :cancelling",
                 ExpressionAttributeNames={
                     "#status": "status", "#booked": "bookedCount",
@@ -1200,6 +1200,15 @@ def cancel_doctor_slot(event, doctor_id):
             doctor_id, slot_time,
         )
         raise ApiError(503, "Appointments were cancelled, but the slot is not finalized. Retry this request.")
+
+    # A doctor-cancelled slot can never be offered again. Remove all active
+    # waitlist entries and invalidate any outstanding hold offers for this slot.
+    try:
+        from lambdas.waitlist import waitlist as waitlist_service
+        waitlist_cleanup = waitlist_service.cancel_for_doctor_slot(slot_id)
+    except Exception:
+        logger.exception("Could not clean waitlist for doctor-cancelled slot slot_id=%s", slot_id)
+        raise ApiError(503, "Appointments were cancelled, but the waitlist could not be cleared. Retry this request.")
 
     newly_cancelled_ids = set(newly_cancelled)
     for item in all_cancelled:
@@ -1224,19 +1233,15 @@ def cancel_doctor_slot(event, doctor_id):
             )
         publish_event("AppointmentCancelled", detail)
 
-    publish_event("SlotSeatFreed", {
-        "slot_id": slot_id,
-        "doctor_id": doctor_id,
-        "slot_time": slot_time,
-        "freed_seats": len(all_cancelled),
-        "reason": "DOCTOR_SLOT_CANCELLATION",
-    })
+    # Deliberately do not publish SlotSeatFreed: this slot is permanently
+    # unavailable, so normal waitlist promotion must not run.
     return {
         "message": "Doctor slot cancelled successfully",
         "slot_id": slot_id,
         "cancelled_appointments": len(all_cancelled),
         "appointments": all_cancelled,
         "already_cancelled": already_finalized,
+        "waitlist_cleanup": waitlist_cleanup,
     }
 
 
