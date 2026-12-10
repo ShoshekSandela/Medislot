@@ -86,11 +86,19 @@ def _apply(store, key, changes, token, *, consume, check_blocked):
             "heldCount": item.get("heldCount"),
             "seatRevision": item.get("seatRevision"),
         }
+        # Releasing a booking/hold must never reopen a slot that the doctor
+        # has blacked out (or otherwise blocked). Keep the blocked status and
+        # isBlackout flag intact while still reconciling the seat counters.
+        current_status = str(item.get("status", "")).upper()
+        remains_blocked = (
+            item.get("isBlackout") is True
+            or current_status in BLOCKED_STATUSES
+        )
         updates = {
             "bookedCount": new_booked,
             "heldCount": new_held,
             "seatRevision": revision + 1,
-            "status": _derive_status(new_booked, new_held, capacity),
+            "status": current_status if remains_blocked else _derive_status(new_booked, new_held, capacity),
         }
         if store.cas(key, expect=expect, updates=updates, token=token):
             return True

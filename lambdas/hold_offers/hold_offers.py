@@ -33,12 +33,27 @@ def issue_offer(repo, store, *, slot_id, doctor_id, slot_time, hold_token, now_e
     Returns the offer, or None when the seat was already processed or nobody is waiting.
     """
     key = {"doctorId": str(doctor_id), "slotTime": slot_time}
+    # A freed seat is not offerable when the doctor has blacked out the slot.
+    # Keep WAITING entries untouched so their queue records are not lost.
+    current_slot = store.get(key)
+    if current_slot is None:
+        return None
+    if (
+        current_slot.get("isBlackout") is True
+        or str(current_slot.get("status", "")).upper() in seats.BLOCKED_STATUSES
+    ):
+        logger.info("Skipping waitlist promotion for blocked slot_id=%s", slot_id)
+        return None
+
     waiters = repo.waiting_for_slot(slot_id)
     if not waiters:
         return None
     try:
         applied = seats.hold_seat(store, key, hold_token)
     except seats.SeatUnavailable:
+        # The slot may have become blocked after the read above. Treat that as
+        # a normal no-offer outcome, not a failed SQS message/retry loop.
+        logger.info("Waitlist promotion skipped because slot is unavailable slot_id=%s", slot_id)
         return None
     if not applied:
         return None  # this freed seat has already been processed

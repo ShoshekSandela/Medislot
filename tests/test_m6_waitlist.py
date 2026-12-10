@@ -402,3 +402,22 @@ def test_accepting_offer_that_overlaps_another_doctors_appointment_is_allowed(mo
     assert result["status"] == "CONFIRMED"
     assert any(s.startswith("INSERT INTO appointments") for s in executed)
     assert not any("a.start_at_ist < %s AND a.end_at_ist > %s" in s for s in executed)
+
+
+def test_blackout_does_not_promote_or_remove_waiting_patients(env):
+    join_patients(env, [101, 102])
+    free_the_seat(env)
+    item = env["store"].items[MemorySlotStore._k(key_for(env["slot"]))]
+    item["status"] = "BLACKOUT"
+    item["isBlackout"] = True
+
+    offer = ho.issue_for_freed_seat(
+        freed_detail(env), repo=env["repo"], store=env["store"],
+        now_epoch=NOW_EPOCH, publish=env["publish"]
+    )
+
+    assert offer is None
+    assert env["repo"].waiting_for_slot(env["slot_id"])
+    assert [row["patientId"] for row in env["repo"].waiting_for_slot(env["slot_id"])] == ["101", "102"]
+    assert all(row["status"] == "WAITING" for row in env["repo"].waiting_for_slot(env["slot_id"]))
+    assert env["store"].get(key_for(env["slot"]))["heldCount"] == 0

@@ -95,3 +95,17 @@ def test_held_and_booked_together_never_exceed_capacity():
         list(pool.map(attempt, range(16)))
     item = s.get(KEY)
     assert item["bookedCount"] + item["heldCount"] <= 3
+
+
+def test_releasing_booking_does_not_reopen_blackout_slot():
+    s = store(capacity=1, booked=1)
+    item = s.items[MemorySlotStore._k(KEY)]
+    item["status"] = "BLACKOUT"
+    item["isBlackout"] = True
+    assert seats.release_booked(s, KEY, "release:blackout:1") is True
+    updated = s.get(KEY)
+    assert updated["bookedCount"] == 0
+    assert updated["status"] == "BLACKOUT"
+    assert updated["isBlackout"] is True
+    with pytest.raises(SeatUnavailable):
+        seats.hold_seat(s, KEY, "hold:blackout:1")
