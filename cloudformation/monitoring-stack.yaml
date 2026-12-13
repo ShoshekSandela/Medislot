@@ -64,39 +64,38 @@ Resources:
       Endpoint: !Ref AlarmNotificationEmail
 
   # =========================================================
-  # AWS BUDGETS — spend ceiling with SNS delivery
+  # BILLING SPEND ALARM — cost visibility without AWS Budgets
   # =========================================================
-
-  MediSlotMonthlyBudget:
-    Type: AWS::Budgets::Budget
+  # AWS Budgets requires budgets:ModifyBudget on the CloudFormation execution
+  # role, which needs an administrator bootstrap re-run that the GitHub Actions
+  # pipeline cannot perform (the pipeline role is blocked from granting itself
+  # permissions by design). Instead we use a CloudWatch alarm on the
+  # AWS/Billing EstimatedCharges metric — the execution role already holds
+  # cloudwatch:PutMetricAlarm, so the pipeline deploys this automatically.
+  #
+  # Note: AWS publishes billing metrics only in us-east-1. The alarm lives
+  # there and is visible in the CloudWatch console and Cost Explorer. It has
+  # no AlarmActions because the alarms SNS topic is in ap-southeast-2; if
+  # cross-region SNS delivery is needed later, create a topic in us-east-1
+  # and add it here.
+  EstimatedChargesAlarm:
+    Type: AWS::CloudWatch::Alarm
     Properties:
-      Budget:
-        BudgetName: !Sub medislot-${Environment}-monthly-budget
-        BudgetType: COST
-        TimeUnit: MONTHLY
-        BudgetLimit:
-          Amount: !Ref MonthlyBudgetUsd
-          Unit: USD
-        CostFilters:
-          TagKeyValue:
-            - !Sub 'user:Project$MediSlot'
-      NotificationsWithSubscribers:
-        - Notification:
-            NotificationType: ACTUAL
-            ComparisonOperator: GREATER_THAN
-            Threshold: 80
-            ThresholdType: PERCENTAGE
-          Subscribers:
-            - SubscriptionType: SNS
-              Address: !Ref AlarmTopicArn
-        - Notification:
-            NotificationType: ACTUAL
-            ComparisonOperator: GREATER_THAN
-            Threshold: 100
-            ThresholdType: PERCENTAGE
-          Subscribers:
-            - SubscriptionType: SNS
-              Address: !Ref AlarmTopicArn
+      AlarmName: !Sub medislot-${Environment}-estimated-charges
+      AlarmDescription: !Sub >-
+        MediSlot ${Environment} estimated AWS charges have exceeded
+        $${MonthlyBudgetUsd} USD.
+      Namespace: AWS/Billing
+      MetricName: EstimatedCharges
+      Dimensions:
+        - Name: Currency
+          Value: USD
+      Statistic: Maximum
+      Period: 86400
+      EvaluationPeriods: 1
+      Threshold: !Ref MonthlyBudgetUsd
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
 
   # =========================================================
   # ALARMS
@@ -444,9 +443,11 @@ Outputs:
   DashboardName:
     Value: !Sub medislot-operations-${Environment}
 
-  BudgetName:
-    Description: AWS Budgets budget name
-    Value: !Sub medislot-${Environment}-monthly-budget
+  EstimatedChargesAlarmName:
+    Description: >-
+      CloudWatch alarm that fires when estimated AWS charges exceed the
+      configured monthly ceiling. Billing metrics live in us-east-1 only.
+    Value: !Sub medislot-${Environment}-estimated-charges
 
   AlarmSubscriptionNote:
     Description: >-
