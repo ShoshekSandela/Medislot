@@ -27,6 +27,24 @@ JWT_SECRET = ssm.get_parameter(
 
 dynamodb = boto3.resource("dynamodb", region_name=REGION)
 token_table = dynamodb.Table(AUTH_TOKENS_TABLE)
+cloudwatch = boto3.client("cloudwatch", region_name=REGION)
+ENVIRONMENT = os.environ.get("ENVIRONMENT", "dev")
+
+
+def emit_metric(name, value=1):
+    """Publish a custom CloudWatch metric. Never raises — must not affect auth decisions."""
+    try:
+        cloudwatch.put_metric_data(
+            Namespace="MediSlot/Bookings",
+            MetricData=[{
+                "MetricName": name,
+                "Dimensions": [{"Name": "Environment", "Value": ENVIRONMENT}],
+                "Value": float(value),
+                "Unit": "Count",
+            }],
+        )
+    except Exception:
+        logger.warning("Could not publish CloudWatch metric %s", name, exc_info=True)
 
 
 def lambda_handler(event, context):
@@ -95,6 +113,7 @@ def lambda_handler(event, context):
 
     except jwt.PyJWTError:
         logger.info("Rejected invalid, expired, or revoked JWT request_id=%s", request_id)
+        emit_metric("TokenRejections")
         raise Exception("Unauthorized")
     except ClientError:
         # Fail closed if revocation status cannot be checked.

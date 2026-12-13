@@ -12,6 +12,17 @@ Parameters:
   AlarmTopicArn:
     Type: String
     Description: SNS topic that receives alarm notifications
+  AlarmNotificationEmail:
+    Type: String
+    Description: >-
+      Email address that will receive CloudWatch alarm and AWS Budgets
+      notifications via the AlarmsTopic. Leave blank to skip the subscription
+      (you can add it manually in SNS later).
+    Default: ''
+  MonthlyBudgetUsd:
+    Type: Number
+    Default: 10
+    Description: Monthly spend ceiling in USD; alerts fire at 80% and 100%
   DatabaseInstanceIdentifier:
     Type: String
     Default: medislot-dev-mysql
@@ -31,7 +42,61 @@ Parameters:
     Default: 50
     Description: Conditional check failures per 5 minutes on the slots table before alarming
 
+Conditions:
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmNotificationEmail, '']]
+
 Resources:
+
+  # =========================================================
+  # SNS EMAIL SUBSCRIPTION — operators receive alarm notifications
+  # =========================================================
+
+  # Subscribes the configured email address to the shared alarms topic so that
+  # every CloudWatch alarm and AWS Budgets threshold notification is delivered
+  # to that inbox. AWS sends a "Confirm subscription" email; the subscriber
+  # must click the link before notifications are delivered.
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopicArn
+      Protocol: email
+      Endpoint: !Ref AlarmNotificationEmail
+
+  # =========================================================
+  # AWS BUDGETS — spend ceiling with SNS delivery
+  # =========================================================
+
+  MediSlotMonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: !Sub medislot-${Environment}-monthly-budget
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref MonthlyBudgetUsd
+          Unit: USD
+        CostFilters:
+          TagKeyValue:
+            - !Sub 'user:Project$MediSlot'
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: SNS
+              Address: !Ref AlarmTopicArn
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: SNS
+              Address: !Ref AlarmTopicArn
 
   # =========================================================
   # ALARMS
@@ -362,12 +427,33 @@ Resources:
                  [{"expression": "SEARCH('{MediSlot/Bookings,Environment,Tier,CancellationType} MetricName=\"CancellationsByTier\" Environment=\"${Environment}\"', 'Sum', 300)", "label": "Cancellations by tier"}],
                  [{"expression": "SEARCH('{MediSlot/Bookings,Environment,Currency} MetricName=\"RefundAmountTotal\" Environment=\"${Environment}\" Currency=\"INR\"', 'Sum', 300)", "label": "Refund amount (INR)"}]
                ]}},
-            {"type": "alarm", "x": 0, "y": 48, "width": 24, "height": 4,
-             "properties": {"title": "Alarm status",
-               "alarms": ["arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:medislot-${Environment}-reschedule-compensated"]}}
+            {"type": "alarm", "x": 0, "y": 48, "width": 24, "height": 6,
+             "properties": {"title": "Alarm status — all monitored conditions",
+               "alarms": [
+                 "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:medislot-${Environment}-dlq-notifications",
+                 "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:medislot-${Environment}-dlq-waitlist",
+                 "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:medislot-${Environment}-reschedule-compensated",
+                 "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:medislot-${Environment}-reschedule-reconciliation",
+                 "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:medislot-${Environment}-api-5xx-rate",
+                 "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:medislot-${Environment}-rds-cpu"
+               ]}}
           ]
         }
 
 Outputs:
   DashboardName:
     Value: !Sub medislot-operations-${Environment}
+
+  BudgetName:
+    Description: AWS Budgets budget name
+    Value: !Sub medislot-${Environment}-monthly-budget
+
+  AlarmSubscriptionNote:
+    Description: >-
+      If AlarmNotificationEmail was supplied, an SNS confirmation email has been
+      sent. The subscriber must click the confirmation link before notifications
+      are delivered.
+    Value: !If
+      - HasAlarmEmail
+      - !Sub 'Subscription requested for ${AlarmNotificationEmail} on topic ${AlarmTopicArn}'
+      - 'No email subscription created (AlarmNotificationEmail was blank)'

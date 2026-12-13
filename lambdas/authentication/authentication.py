@@ -34,6 +34,27 @@ ssm = boto3.client("ssm", region_name=REGION)
 secrets_manager = boto3.client("secretsmanager", region_name=REGION)
 dynamodb = boto3.resource("dynamodb", region_name=REGION)
 token_table = dynamodb.Table(AUTH_TOKENS_TABLE)
+cloudwatch = boto3.client("cloudwatch", region_name=REGION)
+ENVIRONMENT = os.environ.get("ENVIRONMENT", "dev")
+
+
+def emit_metric(name, value=1, dimensions=None):
+    """Publish a custom CloudWatch metric. Never raises — a metric failure must not break auth."""
+    try:
+        metric_dimensions = [{"Name": "Environment", "Value": ENVIRONMENT}]
+        for key, val in (dimensions or {}).items():
+            metric_dimensions.append({"Name": key, "Value": str(val)})
+        cloudwatch.put_metric_data(
+            Namespace="MediSlot/Bookings",
+            MetricData=[{
+                "MetricName": name,
+                "Dimensions": metric_dimensions,
+                "Value": float(value),
+                "Unit": "Count",
+            }],
+        )
+    except Exception:
+        logger.warning("Could not publish CloudWatch metric %s", name, exc_info=True)
 # Secrets are loaded lazily (first request of a warm container) instead of at
 # import time. A failure here used to crash the Lambda during init, which API
 # Gateway reports as an opaque 502 with nothing useful in the logs. Loading
@@ -508,6 +529,7 @@ def login(event):
             )
 
         if not patient and not doctor:
+            emit_metric("LoginFailures")
             return response(401, {"message": "Invalid email or password"})
 
         if patient:
@@ -519,6 +541,7 @@ def login(event):
 
         # Verify the password before returning account-state information.
         if not verify_password(password, account["password_hash"]):
+            emit_metric("LoginFailures")
             return response(401, {"message": "Invalid email or password"})
 
         # Deactivated patient accounts are retained in the database but cannot sign in.
@@ -545,6 +568,7 @@ def login(event):
         access_token, _, _ = new_access_token(profile_id, role)
         refresh_token = create_refresh_token(profile_id, role)
 
+        emit_metric("LoginSuccesses")
         return response(
             200,
             {

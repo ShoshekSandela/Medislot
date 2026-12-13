@@ -159,6 +159,9 @@ Resources:
         - AttributeName: slotTime
           KeyType: RANGE
 
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
       SSESpecification:
         SSEEnabled: true
 
@@ -193,6 +196,9 @@ Resources:
 
         AttributeName: expiresAt
         Enabled: true
+
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
 
       SSESpecification:
         SSEEnabled: true
@@ -251,6 +257,9 @@ Resources:
           Projection:
             ProjectionType: ALL
 
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
       SSESpecification:
         SSEEnabled: true
 
@@ -307,6 +316,9 @@ Resources:
         AttributeName: expiresAt
         Enabled: true
 
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
       SSESpecification:
         SSEEnabled: true
 
@@ -342,6 +354,9 @@ Resources:
         AttributeName: expiresAt
         Enabled: true
 
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
       SSESpecification:
         SSEEnabled: true
 
@@ -376,6 +391,9 @@ Resources:
 
         AttributeName: expiresAt
         Enabled: true
+
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
 
       SSESpecification:
         SSEEnabled: true
