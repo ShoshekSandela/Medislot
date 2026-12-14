@@ -256,6 +256,21 @@ def test_every_notification_event_is_routed_to_the_notification_queue():
         assert notify.roles_for(event, {"appointment_id": 1}), f"{event} has no recipients"
 
 
+def test_notification_sqs_event_source_mapping_is_enabled_in_cloudformation():
+    """The notification queue must always be consumed by the notification Lambda."""
+    from pathlib import Path
+
+    template = (Path(__file__).resolve().parents[1] / "cloudformation/application-stack.yaml").read_text()
+    start = template.index("  NotificationEventSourceMapping:")
+    end = template.index("  # CloudWatch alarms", start)
+    mapping = template[start:end]
+
+    assert "Type: AWS::Lambda::EventSourceMapping" in mapping
+    assert "Enabled: true" in mapping
+    assert "EventSourceArn: !Ref NotificationQueueArn" in mapping
+    assert "FunctionName: !Ref NotificationLambda" in mapping
+
+
 def test_reminder_and_notification_lambdas_send_email_through_sns():
     from pathlib import Path
     text = (Path(__file__).resolve().parents[1] / "cloudformation/application-stack.yaml").read_text()
@@ -330,7 +345,6 @@ class FakeSns:
 def fresh_sns_cache(monkeypatch):
     from lambdas.common import sns_email
     monkeypatch.setattr(sns_email, "_known", set())
-    monkeypatch.setattr(sns_email, "_requested", set())
     return sns_email
 
 

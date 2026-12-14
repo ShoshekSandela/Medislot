@@ -883,6 +883,10 @@ Resources:
   NotificationEventSourceMapping:
     Type: AWS::Lambda::EventSourceMapping
     Properties:
+      # Keep the SQS consumer active after every CloudFormation deployment.
+      # Without this explicit setting, an out-of-band disable can leave messages
+      # accumulating in SQS while the notification Lambda receives no invokes.
+      Enabled: true
       EventSourceArn: !Ref NotificationQueueArn
       FunctionName: !Ref NotificationLambda
       BatchSize: 10
