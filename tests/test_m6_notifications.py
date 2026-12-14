@@ -330,6 +330,7 @@ class FakeSns:
 def fresh_sns_cache(monkeypatch):
     from lambdas.common import sns_email
     monkeypatch.setattr(sns_email, "_known", set())
+    monkeypatch.setattr(sns_email, "_requested", set())
     return sns_email
 
 
