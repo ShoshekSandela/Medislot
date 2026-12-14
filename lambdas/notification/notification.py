@@ -120,7 +120,7 @@ def _sns_publish(topic_arn, message, event_type):
     detail = message.get("detail") or {}
     recipient, summary = _email_context(role, detail)
     email = sns_email.normalise_email(recipient["email"])
-    sns_email.ensure_subscription(_sns, topic_arn, email, dispatch_log=get_log(), now_epoch=int(time.time()))
+    sns_email.ensure_subscription(_sns, topic_arn, email)
     subject, text_body = _email_content(role, event_type, detail, recipient, summary)
     _sns.publish(
         TopicArn=topic_arn,
@@ -298,7 +298,7 @@ def _publish_alarm_email(email, alarm_name, state, body):
     if _sns is None:
         _sns = boto3.client("sns", region_name=REGION)
     email = sns_email.normalise_email(email)
-    sns_email.ensure_subscription(_sns, DOCTOR_TOPIC_ARN, email, dispatch_log=get_log(), now_epoch=int(time.time()))
+    sns_email.ensure_subscription(_sns, DOCTOR_TOPIC_ARN, email)
     subject = f"MediSlot {state}: {alarm_name}"
     _sns.publish(
         TopicArn=DOCTOR_TOPIC_ARN,

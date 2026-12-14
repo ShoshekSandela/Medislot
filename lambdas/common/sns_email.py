@@ -52,43 +52,64 @@ def subscribe(sns, topic_arn, email):
     return result.get("SubscriptionArn")
 
 
-def is_subscribed(sns, topic_arn, email):
-    """True if the address already has an email subscription (confirmed or pending)."""
+class SubscriptionPendingError(RuntimeError):
+    """Raised when SNS has not confirmed an email endpoint yet.
+
+    The caller must not mark the notification as delivered. For SQS-triggered
+    notifications this exception makes the record retryable; after the user
+    confirms the SNS email, a retry can publish the appointment notification.
+    """
+
+
+def subscription_status(sns, topic_arn, email):
+    """Return the matching email SubscriptionArn, or None when absent.
+
+    SNS represents an unconfirmed email subscription with the literal
+    SubscriptionArn ``PendingConfirmation``.
+    """
     email = normalise_email(email)
     paginator = sns.get_paginator("list_subscriptions_by_topic")
     for page in paginator.paginate(TopicArn=topic_arn):
         for item in page.get("Subscriptions", []):
             if item.get("Protocol") == "email" and normalise_email(item.get("Endpoint")) == email:
-                return True
-    return False
+                return item.get("SubscriptionArn")
+    return None
+
+
+def is_subscribed(sns, topic_arn, email):
+    """True only when the matching email subscription is confirmed."""
+    arn = subscription_status(sns, topic_arn, email)
+    return bool(arn and arn != "PendingConfirmation")
 
 
 def ensure_subscription(sns, topic_arn, email, *, dispatch_log=None, now_epoch=0):
-    """Subscribe ``email`` to ``topic_arn`` unless it already is. Safe to call often."""
+    """Ensure a confirmed endpoint exists before allowing notification publish.
+
+    Creating an SNS email subscription only sends a confirmation request. It
+    does not authorize delivery. Never treat PendingConfirmation as success
+    and never cache it as a completed subscription.
+    """
     email = normalise_email(email)
     if not topic_arn or "@" not in email:
-        return False
+        raise ValueError("A valid SNS topic ARN and recipient email are required")
     cache_key = (topic_arn, email)
     if cache_key in _known:
-        return False
-    claim_id = f"SNS-SUBSCRIPTION#{topic_arn.rsplit(':', 1)[-1]}#{email}"
-    if dispatch_log is not None and not dispatch_log.claim(claim_id, now_epoch, now_epoch + RECHECK_SECONDS):
-        _known.add(cache_key)
-        return False
-    try:
-        created = False
-        if not is_subscribed(sns, topic_arn, email):
-            subscribe(sns, topic_arn, email)
-            created = True
-        if dispatch_log is not None:
-            dispatch_log.mark_sent(claim_id)
-        _known.add(cache_key)
-        return created
-    except Exception:
-        if dispatch_log is not None and hasattr(dispatch_log, "release_claim"):
-            dispatch_log.release_claim(claim_id)
-        raise
+        return True
 
+    arn = subscription_status(sns, topic_arn, email)
+    if arn is None:
+        subscribe(sns, topic_arn, email)
+        # A newly-created email subscription is always awaiting confirmation.
+        raise SubscriptionPendingError(
+            f"SNS confirmation required for {email}; confirmation email requested"
+        )
+    if arn == "PendingConfirmation":
+        raise SubscriptionPendingError(
+            f"SNS subscription for {email} is pending confirmation"
+        )
+
+    _known.add(cache_key)
+    return True
 
 def sns_subject(text):
     """SNS subjects must be ASCII, single line and under 100 characters."""

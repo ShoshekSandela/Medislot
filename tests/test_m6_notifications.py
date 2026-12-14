@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 import pytest
 
 from lambdas.appointment import appointment as appt
-from lambdas.common import repos
+from lambdas.common import repos, sns_email
 from lambdas.notification import notification as notify
 from lambdas.no_show import no_show
 from lambdas.reminders import reminder
@@ -333,14 +333,18 @@ def fresh_sns_cache(monkeypatch):
     return sns_email
 
 
-def test_subscription_is_filtered_to_one_recipient(fresh_sns_cache):
+def test_new_subscription_is_not_treated_as_confirmed(fresh_sns_cache):
     sns = FakeSns()
-    assert fresh_sns_cache.ensure_subscription(sns, "arn:topic:patients", " Priya@Example.com ",
-                                               dispatch_log=repos.MemoryDispatchLog(), now_epoch=1)
+    with pytest.raises(fresh_sns_cache.SubscriptionPendingError):
+        fresh_sns_cache.ensure_subscription(sns, "arn:topic:patients", " Priya@Example.com ")
     call = sns.subscribe_calls[0]
     assert call["Protocol"] == "email" and call["Endpoint"] == "priya@example.com"
     assert json.loads(call["Attributes"]["FilterPolicy"]) == {"recipient": ["priya@example.com"]}
     assert call["Attributes"]["FilterPolicyScope"] == "MessageAttributes"
+
+    # Once the recipient confirms, the same endpoint is accepted.
+    sns.subscriptions[0]["SubscriptionArn"] = "arn:aws:sns:region:account:topic:subscription-id"
+    assert fresh_sns_cache.ensure_subscription(sns, "arn:topic:patients", "priya@example.com") is True
 
 
 def test_existing_subscription_is_not_duplicated(fresh_sns_cache):
@@ -362,6 +366,12 @@ def test_sns_publish_sends_readable_email_to_one_person(monkeypatch, fresh_sns_c
     monkeypatch.setattr(notify, "_log", repos.MemoryDispatchLog())
     monkeypatch.setattr(notify, "_email_context", lambda role, detail: (
         {"email": "Priya@Example.com", "first_name": "Priya", "last_name": "Test"}, SUMMARY))
+    with pytest.raises(sns_email.SubscriptionPendingError):
+        notify._sns_publish("arn:topic:patients",
+                            {"event": "AppointmentBooked", "role": "patient", "detail": {"appointment_id": 10}},
+                            "AppointmentBooked")
+    assert sns.published == [], "pending SNS subscriptions must not be treated as delivered"
+    sns.subscriptions[0]["SubscriptionArn"] = "arn:aws:sns:region:account:topic:subscription-id"
     notify._sns_publish("arn:topic:patients",
                         {"event": "AppointmentBooked", "role": "patient", "detail": {"appointment_id": 10}},
                         "AppointmentBooked")
