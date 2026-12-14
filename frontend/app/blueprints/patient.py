@@ -3,10 +3,11 @@ from zoneinfo import ZoneInfo
 import uuid
 
 from flask import (
-    Blueprint, flash, redirect, render_template, request, session, url_for
+    Blueprint, current_app, flash, redirect, render_template, request, session, url_for
 )
 
 from ..api_client import APIError, get, patch, post, put, delete
+from .. import dashboard_metrics
 from ..auth import clear_session, login_session, patient_required
 
 bp = Blueprint("patient", __name__, url_prefix="/patient")
@@ -14,6 +15,8 @@ bp = Blueprint("patient", __name__, url_prefix="/patient")
 # Business rules mirrored from the backend (the API remains the authority).
 MAX_RESCHEDULES_PER_APPOINTMENT = 2
 MAX_ACTIVE_APPOINTMENTS = 3
+# Mirrors the backend weekly rule: at most 3 appointments per doctor per Mon-Sun week.
+MAX_APPOINTMENTS_PER_DOCTOR_PER_WEEK = 3
 
 
 @bp.context_processor
@@ -170,6 +173,31 @@ def register():
     return render_template("patient_register.html", today=_today_ist().isoformat())
 
 
+def _overview_cards():
+    """Overview metric cards. Each source is optional: a failed call hides its card only."""
+    def rows(path, key):
+        try:
+            result = get(path)
+        except APIError:
+            return None
+        data = result.get(key, result) if isinstance(result, dict) else result
+        return data if isinstance(data, list) else None
+
+    try:
+        return dashboard_metrics.patient_overview(
+            rows("/patients/appointments", "appointments"),
+            rows("/appointments/refunds", "refunds"),
+            rows("/patients/me/waitlists", "waitlists"),
+            datetime.now(ZoneInfo("Asia/Kolkata")).replace(tzinfo=None),
+            max_active=MAX_ACTIVE_APPOINTMENTS,
+            max_per_doctor_week=MAX_APPOINTMENTS_PER_DOCTOR_PER_WEEK,
+            max_reschedules=MAX_RESCHEDULES_PER_APPOINTMENT,
+        )
+    except Exception:  # metrics must never break the overview page
+        current_app.logger.exception("Patient overview metrics failed")
+        return None
+
+
 @bp.get("/dashboard")
 @patient_required
 def dashboard():
@@ -188,7 +216,7 @@ def dashboard():
         "components/patient_dashboard.html",
         profile=profile, doctors=doctors, directory=directory, today=_today_ist().isoformat(),
         filters={}, selected_doctor=None, availability=None,
-        bookings=None, active_page="overview",
+        bookings=None, active_page="overview", overview_cards=_overview_cards(),
     )
 
 

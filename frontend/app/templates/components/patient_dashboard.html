@@ -39,11 +39,57 @@
           <div><span class="eyebrow">PATIENT</span><h1>Welcome, {{ session.get('patient_name', 'Patient') }}</h1><p>Manage your details and find the right doctor for your care.</p></div>
           <a class="btn primary" href="#find-doctors">Find a doctor <span>→</span></a>
         </div>
+        {% set oc = overview_cards %}
+        {% if oc and (oc.limits or oc.refunds or oc.attendance) %}
+        <div class="stat-grid patient-metric-grid">
+          {% if oc.limits %}<article class="panel stat-card"><span>Active bookings</span><strong>{{ oc.limits.active }} of {{ oc.limits.max_active }}</strong><small class="{{ 'metric-warn' if oc.limits.at_limit else '' }}">{{ 'Limit reached' if oc.limits.at_limit else 'Upcoming appointments' }}</small></article>{% endif %}
+          {% if oc.attendance %}<article class="panel stat-card"><span>Completed</span><strong>{{ oc.attendance.attended }}</strong><small>Visits attended</small></article>
+          <article class="panel stat-card"><span>Missed</span><strong>{{ oc.attendance.missed }}</strong><small>No-shows</small></article>{% endif %}
+          {% if oc.refunds %}<article class="panel stat-card"><span>Refunds received</span><strong>{{ oc.refunds.total }}</strong><small>{{ oc.refunds.count }} cancellation{{ '' if oc.refunds.count == 1 else 's' }}</small></article>{% endif %}
+        </div>
+        <div class="dashboard-grid patient-metric-cards">
+          <section class="panel">
+            <h2>Next appointment</h2>
+            {% if oc.next_appointment %}{% set na = oc.next_appointment %}
+              <p class="metric-strong">{{ na.doctor }} · {{ na.relative }}</p>
+              <p class="muted metric-line">{{ na.when }}</p>
+              {% if na.hospital %}<p class="muted metric-line">{{ na.hospital }}</p>{% endif %}
+              <p class="muted metric-line">Rescheduled {{ na.reschedules_used }} of {{ na.max_reschedules }}{% if na.can_reschedule %} · can change until {{ na.change_until }}{% endif %}</p>
+              <div class="metric-actions">{% if na.can_reschedule %}<a class="btn secondary small-btn" href="{{ url_for('patient.reschedule_form', appointment_id=na.appointment_id) }}">Reschedule</a>{% endif %}<a class="btn secondary small-btn" href="{{ url_for('patient.booking_history') }}">View bookings</a></div>
+            {% else %}
+              <p class="muted">You have no upcoming appointments.</p>
+              <div class="metric-actions"><a class="btn secondary small-btn" href="#find-doctors">Find a doctor</a></div>
+            {% endif %}
+          </section>
+          {% if oc.waitlist %}<section class="panel">
+            <h2>Waitlist</h2>
+            {% for offer in oc.waitlist.offers %}
+              <div class="metric-offer"><strong>A seat is held for you · {{ offer.minutes_left }} min left</strong><small>{{ offer.slot_time }} IST</small></div>
+            {% endfor %}
+            {% if oc.waitlist.waiting %}<p class="muted metric-line">Waiting for {{ oc.waitlist.waiting }} slot{{ '' if oc.waitlist.waiting == 1 else 's' }}{% if oc.waitlist.best_position %} · best position {{ oc.waitlist.best_position }}{% endif %}</p>{% endif %}
+            {% if not oc.waitlist.offers and not oc.waitlist.waiting %}<p class="muted">You aren't on any waitlist. When a slot is full, you can join its waitlist.</p>{% endif %}
+            <div class="metric-actions"><a class="btn secondary small-btn" href="{{ url_for('patient.waitlists') }}">{{ 'Review offer' if oc.waitlist.offers else 'Open waitlist' }}</a></div>
+          </section>{% endif %}
+          {% if oc.attendance %}<section class="panel">
+            <h2>Attendance</h2>
+            <p class="muted metric-line">{{ oc.attendance.attended }} attended, {{ oc.attendance.missed }} missed of your last {{ oc.attendance.visits }} visit{{ '' if oc.attendance.visits == 1 else 's' }}</p>
+            <div class="metric-bar" role="img" aria-label="{{ oc.attendance.attended_percent }}% of visits attended"><span style="width:{{ oc.attendance.attended_percent }}%"></span></div>
+            <p class="muted metric-line">If you can't make it, cancel early to get a bigger refund.</p>
+          </section>{% endif %}
+          {% if oc.limits %}<section class="panel">
+            <h2>Booking limits</h2>
+            <p class="muted metric-line">Active bookings: {{ oc.limits.active }} of {{ oc.limits.max_active }}</p>
+            {% if oc.limits.weekly %}<p class="muted metric-line">{{ oc.limits.weekly.doctor }}, week of {{ oc.limits.weekly.week_of }}: {{ oc.limits.weekly.used }} of {{ oc.limits.weekly.limit }}</p>{% endif %}
+            <p class="muted metric-line">{{ 'Complete or cancel an appointment to book another.' if oc.limits.at_limit else 'You can book ' ~ (oc.limits.max_active - oc.limits.active) ~ ' more.' }}</p>
+          </section>{% endif %}
+        </div>
+        {% else %}
         <div class="stat-grid patient-stat-grid">
           <article class="panel stat-card"><span>My account</span><strong>Active</strong><small>Your patient profile is ready</small></article>
           <article class="panel stat-card"><span>Doctor discovery</span><strong>Explore</strong><small>Search by name, hospital, speciality or city</small></article>
           <article class="panel stat-card"><span>Consultation slots</span><strong>Browse</strong><small>Check availability before booking</small></article>
         </div>
+        {% endif %}
         <div class="panel patient-welcome-panel">
           <h2>Welcome to your patient workspace</h2>
           <p class="muted">Use the menu to update your profile, find doctors, check available consultation slots, and review your appointments.</p>
@@ -347,7 +393,7 @@
 <style>
 .patient-content{max-width:1400px;min-width:0}.patient-waitlist-list{display:grid;gap:14px}.patient-waitlist-card{margin:0;padding:18px}.patient-waitlist-info h3{margin:0 0 8px}.patient-waitlist-info p{margin:7px 0;color:var(--muted);font-size:13px}.patient-waitlist-info form{margin-top:12px}.patient-reschedule-summary{padding:14px;border:1px solid var(--border,var(--line));border-radius:12px;margin:14px 0}.patient-reschedule-summary p{margin:5px 0}.patient-reschedule-date,.patient-reschedule-submit{display:flex;align-items:end;gap:12px;margin:16px 0}.patient-reschedule-date label,.patient-reschedule-submit label{flex:1;display:grid;gap:6px}.patient-reschedule-date input,.patient-reschedule-submit select{min-height:42px;width:100%}.patient-page[hidden]{display:none!important}
  .patient-email-control{position:relative;display:flex;align-items:center}.patient-email-control input{width:100%;padding-right:42px;cursor:not-allowed}.patient-email-lock{position:absolute;right:13px;opacity:0;color:var(--muted);pointer-events:none;transition:opacity .15s ease}.patient-email-field:hover .patient-email-lock,.patient-email-field:focus-within .patient-email-lock{opacity:1}
-.patient-stat-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+.patient-stat-grid{grid-template-columns:repeat(3,minmax(0,1fr))}.patient-metric-cards{margin:17px 0}.metric-strong{font-weight:700;margin:4px 0}.metric-line{margin:4px 0;font-size:13px}.metric-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}.metric-warn{color:#c98a1b!important}.metric-offer{display:grid;gap:3px;padding:10px 12px;border-radius:10px;background:var(--accent);color:var(--primary2);margin:6px 0}.metric-offer small{color:var(--primary2)}.metric-bar{height:8px;border-radius:9px;background:rgba(201,138,27,.45);overflow:hidden;margin:10px 0}.metric-bar span{display:block;height:100%;background:var(--primary)}
 .patient-welcome-panel{margin-top:18px}.patient-quick-links{display:flex;gap:10px;flex-wrap:wrap;margin-top:18px}
 .patient-doctor-grid,.patient-slot-grid,.patient-type-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
 .patient-doctor-card{margin:0;display:flex;align-items:center;gap:14px;min-width:0;flex-wrap:wrap}

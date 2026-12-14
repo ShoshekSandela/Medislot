@@ -27,6 +27,7 @@ from ..api_client import (
 )
 
 from ..auth import doctor_required, login_session, clear_session
+from .. import dashboard_metrics
 
 from ..formatters import *
 
@@ -693,6 +694,16 @@ def dashboard():
 
 
 
+    # Extra metrics are optional: if the endpoint is unavailable (for example
+    # the backend is not deployed yet) the new cards are hidden and nothing
+    # else on the overview changes.
+    try:
+        practice_metrics = dashboard_metrics.doctor_overview(get("/doctors/metrics"))
+    except APIError:
+        practice_metrics = None
+    except Exception:
+        current_app.logger.exception("Doctor overview metrics failed")
+        practice_metrics = None
     return page(
 
         "Overview",
@@ -700,6 +711,8 @@ def dashboard():
         "dashboard",
 
         stats=stats,
+        practice_metrics=practice_metrics,
+        today_blocks=dashboard_metrics.today_strip(slots) if schedule_data is not None else [],
 
         next_patient=upcoming[0] if upcoming else None,
 

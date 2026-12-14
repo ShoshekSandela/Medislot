@@ -1639,6 +1639,152 @@ def create_photo_upload(connection, doctor_id, data):
     })
 
 
+METRICS_FEE_SQL = "COALESCE(NULLIF(a.consultation_fee, 0), ct.consultation_fee)"
+# Same legacy fallback as the refund ledger API, so dashboard totals match it.
+METRICS_REFUND_SQL = f"""
+    CASE WHEN r.refund_amount > 0 THEN r.refund_amount
+         ELSE ROUND(COALESCE(NULLIF(r.original_fee, 0), {METRICS_FEE_SQL}) * r.refund_percentage / 100, 2)
+    END"""
+METRICS_LATEST_REFUND_JOIN = """
+    LEFT JOIN refund_ledger r ON r.refund_id = (
+        SELECT MAX(r2.refund_id) FROM refund_ledger r2 WHERE r2.appointment_id = a.appointment_id)"""
+WAITLIST_DEMAND_DAYS = 14
+WAITLIST_DEMAND_MAX_SLOTS = 25
+
+
+def _metrics_slots(doctor_id, lower, upper):
+    table = dynamodb.Table(os.environ.get("SLOTS_TABLE_NAME", "medislot-dev-slots"))
+    condition = Key("doctorId").eq(str(doctor_id)) & Key("slotTime").between(lower, upper)
+    result = table.query(KeyConditionExpression=condition)
+    items = result.get("Items", [])
+    while result.get("LastEvaluatedKey"):
+        result = table.query(KeyConditionExpression=condition, ExclusiveStartKey=result["LastEvaluatedKey"])
+        items.extend(result.get("Items", []))
+    for item in items:
+        item["bookedCount"] = booked_count_value(item.get("bookedCount", 0))
+    return items
+
+
+def _waiting_patients(slot_id):
+    from lambdas.common import repos
+    table = dynamodb.Table(os.environ["WAITLIST_TABLE_NAME"])
+    entries = repos.DynamoWaitlistRepo(table, None).entries_for_slot(slot_id)
+    return sum(1 for entry in entries if str(entry.get("status", "")).upper() in {"WAITING", "OFFERED"})
+
+
+def doctor_metrics(connection, doctor_id, now=None, slots_loader=None, waiting_loader=None):
+    """GET /doctors/metrics: revenue, outcomes, no-shows, utilisation and waitlist demand.
+
+    Every section is independent: one that cannot be computed is returned as
+    null (and logged) so the dashboard still shows the others.
+    """
+    from lambdas.common import dashboard_metrics as dm
+    now = now or datetime.now(ZoneInfo("Asia/Kolkata")).replace(tzinfo=None, microsecond=0)
+    slots_loader = slots_loader or _metrics_slots
+    waiting_loader = waiting_loader or _waiting_patients
+    result = {"generated_at": now.isoformat(timespec="seconds"), "currency": "INR",
+              "basis": "Recorded consultation fees, not payments received"}
+
+    def section(name, compute):
+        try:
+            result[name] = compute()
+        except Exception:
+            logger.exception("Doctor metric %s failed doctor_id=%s", name, doctor_id)
+            result[name] = None
+
+    def history_rows():
+        lower, upper = dm.query_window(now)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"""SELECT a.appointment_id, a.start_at_ist, a.status, {METRICS_FEE_SQL} AS fee,
+                           r.cancellation_type, r.original_fee, {METRICS_REFUND_SQL} AS refund_amount
+                    FROM appointments a
+                    JOIN consultation_types ct ON ct.consultation_type_id = a.consultation_type_id
+                    {METRICS_LATEST_REFUND_JOIN}
+                    WHERE a.doctor_id = %s AND a.start_at_ist >= %s AND a.start_at_ist < %s""",
+                (doctor_id, lower, upper),
+            )
+            return cursor.fetchall()
+
+    rows_cache = {}
+
+    def rows():
+        if "rows" not in rows_cache:
+            rows_cache["rows"] = history_rows()
+        return rows_cache["rows"]
+
+    def booked_ahead():
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"""SELECT COUNT(*) AS appointments, COALESCE(SUM({METRICS_FEE_SQL}), 0) AS amount
+                    FROM appointments a
+                    JOIN consultation_types ct ON ct.consultation_type_id = a.consultation_type_id
+                    WHERE a.doctor_id = %s AND a.status IN ('CONFIRMED', 'BOOKED') AND a.start_at_ist >= %s""",
+                (doctor_id, now),
+            )
+            row = cursor.fetchone() or {}
+        return {"appointments": int(row.get("appointments") or 0), "amount": dm.money(row.get("amount"))}
+
+    def outcomes_to_record():
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """SELECT COUNT(*) AS pending FROM appointments
+                   WHERE doctor_id = %s AND status IN ('CONFIRMED', 'BOOKED') AND end_at_ist <= %s""",
+                (doctor_id, now),
+            )
+            return int((cursor.fetchone() or {}).get("pending") or 0)
+
+    def cancellations():
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"""SELECT r.cancellation_type, COUNT(*) AS appointments,
+                           COALESCE(SUM({METRICS_REFUND_SQL}), 0) AS refunded
+                    FROM appointments a
+                    JOIN consultation_types ct ON ct.consultation_type_id = a.consultation_type_id
+                    {METRICS_LATEST_REFUND_JOIN}
+                    WHERE a.doctor_id = %s AND r.refund_id IS NOT NULL AND a.cancelled_at_ist >= %s
+                    GROUP BY r.cancellation_type""",
+                (doctor_id, now - timedelta(days=30)),
+            )
+            found = {str(row.get("cancellation_type") or "").upper(): row for row in cursor.fetchall()}
+        by = lambda kind: int((found.get(kind) or {}).get("appointments") or 0)
+        return {"by_patients": by("PATIENT"), "by_doctor": by("DOCTOR"),
+                "refunded": sum((dm.money(row.get("refunded")) for row in found.values()), dm.ZERO)}
+
+    def week_utilisation():
+        this_week = dm.week_start(now)
+        def bounds(start):
+            return (start.replace(tzinfo=None).isoformat() + "+05:30",
+                    (start + timedelta(days=6, hours=23, minutes=59, seconds=59)).isoformat() + "+05:30")
+        current = dm.utilisation(slots_loader(doctor_id, *bounds(this_week)))
+        previous = dm.utilisation(slots_loader(doctor_id, *bounds(this_week - timedelta(weeks=1))))
+        return {"this_week": current, "last_week": previous}
+
+    def waitlist_demand():
+        if not os.environ.get("WAITLIST_TABLE_NAME") and waiting_loader is _waiting_patients:
+            return None
+        upper = (now + timedelta(days=WAITLIST_DEMAND_DAYS)).isoformat() + "+05:30"
+        full = dm.full_upcoming_slots(slots_loader(doctor_id, now.isoformat() + "+05:30", upper), now)
+        busiest, total, slots_with_waiting = None, 0, 0
+        for slot in full[:WAITLIST_DEMAND_MAX_SLOTS]:
+            waiting = waiting_loader(str(slot["slotId"]))
+            if waiting:
+                total += waiting
+                slots_with_waiting += 1
+                if not busiest or waiting > busiest["waiting"]:
+                    busiest = {"slot_time": slot["slotTime"], "waiting": waiting}
+        return {"patients_waiting": total, "full_slots": slots_with_waiting, "busiest": busiest,
+                "days_ahead": WAITLIST_DEMAND_DAYS}
+
+    section("revenue", lambda: {**dm.revenue(rows(), now), "booked_ahead": booked_ahead()})
+    section("no_show", lambda: dm.no_show_rate(rows(), now))
+    section("outcomes_to_record", outcomes_to_record)
+    section("cancellations_30d", cancellations)
+    section("utilisation", week_utilisation)
+    section("waitlist_demand", waitlist_demand)
+    return dm.to_json(result)
+
+
 @log_execution
 def doctor_schedule(connection, doctor_id, query_params):
     """Return this doctor's generated slots for one IST calendar date."""
@@ -2001,7 +2147,7 @@ def lambda_handler(event, context):
 
         reserved = {
             "profile", "photo", "schedule", "availability", "blackouts",
-            "consultation-types", "appointments", "slots", "specialisations",
+            "consultation-types", "appointments", "slots", "specialisations", "metrics",
         }
         is_public_detail = (
             len(parts) == 2 and parts[0] == "doctors" and parts[1] not in reserved
@@ -2064,6 +2210,9 @@ def lambda_handler(event, context):
 
             if request_path == "/doctors/schedule" and method == "GET":
                 return doctor_schedule(connection, doctor_id, query_params)
+
+            if request_path == "/doctors/metrics" and method == "GET":
+                return response(200, doctor_metrics(connection, doctor_id))
 
             if len(parts) >= 2 and parts[0] == "doctors":
                 resource = parts[1]
