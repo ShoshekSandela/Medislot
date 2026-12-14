@@ -98,6 +98,9 @@ Parameters:
   DispatchLogTableName:
     Type: String
     Default: medislot-dev-dispatch-log
+  NotificationLogTableName:
+    Type: String
+    Default: medislot-dev-notification-log
   NotificationQueueArn:
     Type: String
   WaitlistQueueArn:
@@ -848,7 +851,8 @@ Resources:
           DB_HOST: !Ref DatabaseHost
           DB_NAME: !Ref DatabaseName
           USE_SSM_SETTINGS: '1'
-          DISPATCH_LOG_TABLE_NAME: !Ref DispatchLogTableName
+          DISPATCH_LOG_TABLE_NAME: !Ref NotificationLogTableName
+          LEGACY_DISPATCH_LOG_TABLE_NAME: !Ref DispatchLogTableName
           PATIENT_TOPIC_ARN: !Ref PatientTopicArn
           DOCTOR_TOPIC_ARN: !Ref DoctorTopicArn
           # Emails are delivered through SNS filtered email subscriptions.
@@ -881,7 +885,8 @@ Resources:
           DB_HOST: !Ref DatabaseHost
           DB_NAME: !Ref DatabaseName
           USE_SSM_SETTINGS: '1'
-          DISPATCH_LOG_TABLE_NAME: !Ref DispatchLogTableName
+          DISPATCH_LOG_TABLE_NAME: !Ref NotificationLogTableName
+          LEGACY_DISPATCH_LOG_TABLE_NAME: !Ref DispatchLogTableName
           PATIENT_TOPIC_ARN: !Ref PatientTopicArn
           DOCTOR_TOPIC_ARN: !Ref DoctorTopicArn
           # Emails are delivered through SNS filtered email subscriptions.

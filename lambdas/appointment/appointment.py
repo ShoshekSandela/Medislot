@@ -1176,7 +1176,15 @@ def _cancel_single_appointment(appointment_id, caller_id, role):
     # Re-publishing on a retry is intentional: consumers should be idempotent.
     # It allows recovery when the first invocation committed cancellation but
     # failed before publishing the events.
-    publish_event("AppointmentCancelled", result)
+    # The event also carries who and when (the API response does not change),
+    # so notifications can be logged by recipient and appointment time.
+    publish_event("AppointmentCancelled", {
+        **result,
+        "patient_id": int(appointment["patient_id"]),
+        "doctor_id": int(appointment["doctor_id"]),
+        "slot_id": str(appointment["slot_id"]),
+        "slot_time": slot_time,
+    })
     publish_event("SlotSeatFreed", {
         "slot_id": str(appointment["slot_id"]),
         "doctor_id": int(appointment["doctor_id"]),

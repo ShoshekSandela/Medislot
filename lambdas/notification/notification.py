@@ -9,7 +9,9 @@ lambdas/common/sns_email.py). DispatchLog protects against duplicate delivery.
 import json
 import logging
 import os
+import re
 import time
+from datetime import datetime, timezone
 
 import boto3
 
@@ -21,7 +23,9 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 REGION = appt.REGION
-DISPATCH_TABLE_NAME = os.environ.get("DISPATCH_LOG_TABLE_NAME", "medislot-dev-dispatch-log")
+DISPATCH_TABLE_NAME = os.environ.get("DISPATCH_LOG_TABLE_NAME", "medislot-dev-notification-log")
+# The previous dispatch log (key dispatchId). Read only, until its rows expire.
+LEGACY_DISPATCH_TABLE_NAME = os.environ.get("LEGACY_DISPATCH_LOG_TABLE_NAME", "")
 PATIENT_TOPIC_ARN = os.environ.get("PATIENT_TOPIC_ARN", "")
 DOCTOR_TOPIC_ARN = os.environ.get("DOCTOR_TOPIC_ARN", "")
 DISPATCH_TTL_SECONDS = 7 * 24 * 60 * 60
@@ -70,6 +74,72 @@ def _topic_for(role):
     return PATIENT_TOPIC_ARN if role == "patient" else DOCTOR_TOPIC_ARN
 
 
+def event_label(detail_type):
+    """AppointmentBooked -> APPOINTMENT_BOOKED."""
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", str(detail_type)).upper()
+
+
+def _slot_time_from_slot_id(slot_id):
+    parts = str(slot_id or "").split("#")
+    return parts[-1] if len(parts) >= 4 else None
+
+
+def _ist_time(value):
+    """Any appointment/slot time -> '2026-12-21T11:00:00+05:30', or None."""
+    if not value:
+        return None
+    try:
+        _, naive = appt.normalise_slot_time(value)
+    except Exception:
+        return None
+    return naive.strftime("%Y-%m-%dT%H:%M:%S") + "+05:30"
+
+
+def _dispatch_facts(detail):
+    """Recipient ids, slot and appointment time for the log entry, from the event only.
+
+    The dispatch key must be identical on every retry of the same event, so it
+    is never built from a database read (which could fail or change). An event
+    without a time (published before this change) uses the fixed "no-time".
+    """
+    slot_id = detail.get("slot_id")
+    doctor_id = detail.get("doctor_id")
+    if doctor_id is None and slot_id:
+        doctor_id = str(slot_id).split("#")[0] or None
+    time_value = detail.get("start_at_ist") or detail.get("slot_time") or _slot_time_from_slot_id(slot_id)
+    return {"patient_id": detail.get("patient_id"), "doctor_id": doctor_id,
+            "slot_id": slot_id, "time": _ist_time(time_value)}
+
+
+def dispatch_entry(detail_type, detail, role, facts):
+    """The dispatch-log row identity for one recipient of one notification.
+
+    Deterministic for a given event and recipient (retries map to the same key),
+    and distinct for every genuinely different email.
+    """
+    reference = reference_for(detail_type, detail)
+    interval = interval_for(detail_type, detail)
+    # The slot time already leads the sort key, so a waitlist join only needs
+    # its join time to be unique (the old reference repeated the whole slot id).
+    readable_reference = (f"joined-{detail.get('joined_at', '')}" if detail_type == "WaitlistJoined"
+                          else reference)
+    recipient_id = facts["patient_id"] if role == "patient" else facts["doctor_id"]
+    recipient = f"{role}-{recipient_id}" if recipient_id not in (None, "") else f"{role}-unknown"
+    label = event_label(detail_type)
+    entry = {
+        "recipient": recipient,
+        "dispatchSortKey": f"{facts['time'] or 'no-time'}#{label}#{readable_reference}#{interval}",
+        "legacyId": f"{reference}#{detail_type.upper()}#{interval}#{role}",
+        "eventType": label,
+        "appointmentId": detail.get("appointment_id"),
+        "patientId": facts["patient_id"],
+        "doctorId": facts["doctor_id"],
+        "slotId": facts["slot_id"],
+        "slotTime": facts["time"],
+    }
+    return entry
+
+
 def dispatch(detail_type, detail, *, dispatch_log=None, publish=None, now_epoch=None):
     """Publish one SNS email notification per recipient, exactly once.
 
@@ -81,13 +151,13 @@ def dispatch(detail_type, detail, *, dispatch_log=None, publish=None, now_epoch=
     now_epoch = now_epoch or int(time.time())
     sns_sent = 0
 
-    for role in roles_for(detail_type, detail):
-        dispatch_id = (
-            f"{reference_for(detail_type, detail)}#{detail_type.upper()}#"
-            f"{interval_for(detail_type, detail)}#{role}"
-        )
+    roles = roles_for(detail_type, detail)
+    facts = _dispatch_facts(detail) if roles else None
+    for role in roles:
+        dispatch_id = dispatch_entry(detail_type, detail, role, facts)
         if not dispatch_log.claim(dispatch_id, now_epoch, now_epoch + DISPATCH_TTL_SECONDS):
-            logger.info("SNS notification already dispatched dispatch_id=%s", dispatch_id)
+            logger.info("SNS notification already dispatched recipient=%s key=%s",
+                        dispatch_id["recipient"], dispatch_id["dispatchSortKey"])
             continue
         try:
             publish(
@@ -202,7 +272,9 @@ def _email_content(role, event_type, detail, recipient, summary=None):
 def get_log():
     global _log
     if _log is None:
-        _log = repos.DynamoDispatchLog(boto3.resource("dynamodb", region_name=REGION).Table(DISPATCH_TABLE_NAME))
+        dynamodb = boto3.resource("dynamodb", region_name=REGION)
+        legacy = dynamodb.Table(LEGACY_DISPATCH_TABLE_NAME) if LEGACY_DISPATCH_TABLE_NAME else None
+        _log = repos.DynamoDispatchLog(dynamodb.Table(DISPATCH_TABLE_NAME), legacy_table=legacy)
     return _log
 
 
@@ -268,13 +340,21 @@ def dispatch_alarm(alarm, *, doctors=None, dispatch_log=None, publish=None, now_
         state,
         str(alarm.get("StateChangeTime") or alarm.get("StateUpdatedTimestamp") or "unknown"),
     ))
+    changed_raw = str(alarm.get("StateChangeTime") or alarm.get("StateUpdatedTimestamp") or "unknown")
+    changed_at = _alarm_time(changed_raw)
     sent = 0
     for doctor in doctors:
         email = sns_email.normalise_email(doctor.get("email"))
         doctor_id = doctor.get("doctor_id")
         if not email or doctor_id is None:
             continue
-        dispatch_id = f"CLOUDWATCH#{identity}#DOCTOR#{int(doctor_id)}"
+        dispatch_id = {
+            "recipient": f"doctor-{int(doctor_id)}",
+            "dispatchSortKey": f"{changed_at}#CLOUDWATCH_ALARM#{alarm_name}#{state}",
+            "legacyId": f"CLOUDWATCH#{identity}#DOCTOR#{int(doctor_id)}",
+            "eventType": "CLOUDWATCH_ALARM", "doctorId": int(doctor_id),
+            "alarmName": alarm_name, "alarmState": state,
+        }
         if not dispatch_log.claim(dispatch_id, now_epoch, now_epoch + ALARM_DISPATCH_TTL_SECONDS):
             continue
         try:
@@ -292,6 +372,19 @@ def dispatch_alarm(alarm, *, doctors=None, dispatch_log=None, publish=None, now_
     else:
         logger.warning("No active doctor email recipients for CloudWatch alarm=%s", alarm_name)
     return sent
+
+
+def _alarm_time(value):
+    """CloudWatch '2026-12-14T11:56:35.123+0000' -> '2026-12-14T17:26:35+05:30' (raw text if unparsable)."""
+    text = str(value)
+    try:
+        cleaned = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", text.replace("Z", "+00:00"))
+        moment = datetime.fromisoformat(cleaned)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return repos.ist_iso(moment.timestamp())
+    except ValueError:
+        return text
 
 
 def _publish_alarm_email(email, alarm_name, state, body):

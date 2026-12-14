@@ -6,6 +6,7 @@ data-stack.yaml) and an in-memory implementation with identical semantics
 """
 
 import threading
+from datetime import datetime, timedelta, timezone
 import time
 
 from boto3.dynamodb.conditions import Attr, Key
@@ -219,33 +220,88 @@ class MemoryWaitlistRepo:
                     if v["offerStatus"] == "PENDING" and v["expiresAt"] <= now_epoch]
 
 
+IST_OFFSET = timedelta(hours=5, minutes=30)
+
+
+def ist_iso(epoch):
+    """Epoch seconds -> '2026-12-14T17:26:35+05:30'. One fixed format, so these
+    strings sort (and compare) in time order, which the stale-claim check uses."""
+    moment = datetime.fromtimestamp(int(epoch), tz=timezone.utc) + IST_OFFSET
+    return moment.strftime("%Y-%m-%dT%H:%M:%S") + "+05:30"
+
+
+def dispatch_key(entry):
+    """(recipient, dispatchSortKey) for an entry dict; a plain string is an old-style id."""
+    if isinstance(entry, dict):
+        return entry["recipient"], entry["dispatchSortKey"]
+    return str(entry)
+
+
 class DynamoDispatchLog:
-    """Exactly-once claim per dispatch id. Stale PENDING claims can be retaken."""
+    """Exactly-once claim per notification, laid out like the waitlist table.
+
+    Key: recipient (e.g. patient-7) + dispatchSortKey
+    (e.g. 2026-12-21T11:00:00+05:30#APPOINTMENT_BOOKED#appt-33#EVENT).
+    Readable columns: eventType, appointmentId, patientId, doctorId, slotId,
+    slotTime, claimedAt, expiresAt, status. ttl (epoch seconds) drives DynamoDB TTL.
+
+    legacy_table is the previous dispatch log (key dispatchId). While it still
+    holds unexpired rows, an email already sent under the old key format is not
+    sent again, so switching tables cannot cause a duplicate email.
+    """
 
     STALE_AFTER_SECONDS = 300
+    DETAIL_COLUMNS = ("eventType", "appointmentId", "patientId", "doctorId", "slotId", "slotTime",
+                      "alarmName", "alarmState")
 
-    def __init__(self, table):
+    def __init__(self, table, legacy_table=None):
         self.table = table
+        self.legacy_table = legacy_table
 
-    def claim(self, dispatch_id, now_epoch, ttl_epoch):
+    @staticmethod
+    def _key(entry):
+        recipient, sort_key = dispatch_key(entry)
+        return {"recipient": recipient, "dispatchSortKey": sort_key}
+
+    def _sent_under_legacy_key(self, entry, now_epoch):
+        legacy_id = entry.get("legacyId") if isinstance(entry, dict) else None
+        if self.legacy_table is None or not legacy_id:
+            return False
         try:
-            self.table.put_item(
-                Item={"dispatchId": dispatch_id, "status": "PENDING",
-                      "claimedAt": now_epoch, "expiresAt": ttl_epoch},
-                ConditionExpression="attribute_not_exists(dispatchId)",
-            )
+            row = self.legacy_table.get_item(Key={"dispatchId": legacy_id}, ConsistentRead=True).get("Item")
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") == "ResourceNotFoundException":
+                return False  # the old table has been removed: nothing left to check
+            raise
+        if not row:
+            return False
+        if row.get("status") == "SENT":
+            return True
+        # An old-format claim still in progress elsewhere: only a stale one may be taken over.
+        return int(row.get("claimedAt") or 0) > now_epoch - self.STALE_AFTER_SECONDS
+
+    def claim(self, entry, now_epoch, ttl_epoch):
+        if self._sent_under_legacy_key(entry, now_epoch):
+            return False
+        item = {**self._key(entry), "status": "PENDING", "claimedAt": ist_iso(now_epoch),
+                "expiresAt": ist_iso(ttl_epoch), "ttl": int(ttl_epoch)}
+        if isinstance(entry, dict):
+            item.update({name: str(entry[name]) for name in self.DETAIL_COLUMNS
+                         if entry.get(name) not in (None, "")})
+        try:
+            self.table.put_item(Item=item, ConditionExpression="attribute_not_exists(recipient)")
             return True
         except ClientError as error:
             if not _is_conditional_failure(error):
                 raise
         try:
             self.table.update_item(
-                Key={"dispatchId": dispatch_id},
+                Key=self._key(entry),
                 UpdateExpression="SET #s = :pending, claimedAt = :now",
                 ConditionExpression="#s = :pending AND claimedAt <= :stale",
                 ExpressionAttributeNames={"#s": "status"},
-                ExpressionAttributeValues={":pending": "PENDING", ":now": now_epoch,
-                                           ":stale": now_epoch - self.STALE_AFTER_SECONDS},
+                ExpressionAttributeValues={":pending": "PENDING", ":now": ist_iso(now_epoch),
+                                           ":stale": ist_iso(now_epoch - self.STALE_AFTER_SECONDS)},
             )
             return True
         except ClientError as error:
@@ -253,19 +309,19 @@ class DynamoDispatchLog:
                 return False
             raise
 
-    def mark_sent(self, dispatch_id):
+    def mark_sent(self, entry):
         self.table.update_item(
-            Key={"dispatchId": dispatch_id},
+            Key=self._key(entry),
             UpdateExpression="SET #s = :sent",
             ExpressionAttributeNames={"#s": "status"},
             ExpressionAttributeValues={":sent": "SENT"},
         )
 
-    def release_claim(self, dispatch_id):
+    def release_claim(self, entry):
         """Remove a failed PENDING claim so the SQS retry can attempt delivery."""
         try:
             self.table.delete_item(
-                Key={"dispatchId": dispatch_id},
+                Key=self._key(entry),
                 ConditionExpression="#s = :pending",
                 ExpressionAttributeNames={"#s": "status"},
                 ExpressionAttributeValues={":pending": "PENDING"},
@@ -280,26 +336,29 @@ class MemoryDispatchLog:
         self.lock = threading.Lock()
         self.rows = {}
 
-    def claim(self, dispatch_id, now_epoch, ttl_epoch):
+    def claim(self, entry, now_epoch, ttl_epoch):
+        key = dispatch_key(entry)
         with self.lock:
-            row = self.rows.get(dispatch_id)
+            row = self.rows.get(key)
             if row is None:
-                self.rows[dispatch_id] = {"status": "PENDING", "claimedAt": now_epoch}
+                self.rows[key] = {"status": "PENDING", "claimedAt": now_epoch,
+                                  "entry": dict(entry) if isinstance(entry, dict) else entry}
                 return True
             if row["status"] == "PENDING" and row["claimedAt"] <= now_epoch - DynamoDispatchLog.STALE_AFTER_SECONDS:
                 row["claimedAt"] = now_epoch
                 return True
             return False
 
-    def mark_sent(self, dispatch_id):
+    def mark_sent(self, entry):
         with self.lock:
-            self.rows[dispatch_id]["status"] = "SENT"
+            self.rows[dispatch_key(entry)]["status"] = "SENT"
 
-    def release_claim(self, dispatch_id):
+    def release_claim(self, entry):
+        key = dispatch_key(entry)
         with self.lock:
-            row = self.rows.get(dispatch_id)
+            row = self.rows.get(key)
             if row and row.get("status") == "PENDING":
-                self.rows.pop(dispatch_id, None)
+                self.rows.pop(key, None)
 
 
 def now_epoch():

@@ -695,6 +695,12 @@ Resources:
                   - dynamodb:UpdateItem
                   - dynamodb:DeleteItem
                 Resource:
+                  - !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/medislot-${Environment}-notification-log
+              # Previous dispatch log: read only, to avoid re-sending emails it already recorded.
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                Resource:
                   - !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/medislot-${Environment}-dispatch-log
         - PolicyName: NotificationTopicKmsUse
           PolicyDocument:
@@ -779,6 +785,12 @@ Resources:
                   - dynamodb:PutItem
                   - dynamodb:UpdateItem
                   - dynamodb:DeleteItem
+                Resource:
+                  - !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/medislot-${Environment}-notification-log
+              # Previous dispatch log: read only, to avoid re-sending emails it already recorded.
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
                 Resource:
                   - !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/medislot-${Environment}-dispatch-log
         - PolicyName: ReminderPublish

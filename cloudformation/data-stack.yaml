@@ -402,6 +402,42 @@ Resources:
         - Key: Project
           Value: MediSlot
 
+  # =========================================================
+  # DYNAMODB - NOTIFICATION LOG (replaces the dispatch log)
+  # =========================================================
+  # Laid out like the waitlist table: who (recipient) + what and when
+  # (dispatchSortKey = appointment time#EVENT#reference#interval), with
+  # readable claimedAt/expiresAt. "ttl" (epoch seconds) drives automatic
+  # deletion, because DynamoDB TTL only works on a number. The old
+  # DispatchLogTable above stays, read-only, until its rows expire; remove it
+  # in a later release (after 30 days, the longest TTL it holds).
+
+  NotificationLogTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub medislot-${Environment}-notification-log
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: recipient
+          AttributeType: S
+        - AttributeName: dispatchSortKey
+          AttributeType: S
+      KeySchema:
+        - AttributeName: recipient
+          KeyType: HASH
+        - AttributeName: dispatchSortKey
+          KeyType: RANGE
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+      Tags:
+        - Key: Project
+          Value: MediSlot
+
 
   # =========================================================
   # S3 - APPLICATION FILES / PROFILE PHOTOS
@@ -496,8 +532,12 @@ Outputs:
 
 
   DispatchLogTableName:
-    Description: DynamoDB dispatch log table name
+    Description: DynamoDB dispatch log table name (legacy, read-only until removed)
     Value: !Ref DispatchLogTable
+
+  NotificationLogTableName:
+    Description: DynamoDB notification log table name
+    Value: !Ref NotificationLogTable
 
 
   ApplicationFilesBucketName:
