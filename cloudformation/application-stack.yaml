@@ -309,7 +309,7 @@ Resources:
           IDEMPOTENCY_TABLE_NAME: !Ref IdempotencyTableName
           REFUND_TIERS_PARAMETER: !Sub /medislot/${Environment}/refund/tiers
           MAX_ACTIVE_APPOINTMENTS_PER_PATIENT: '3'
-          MAX_UPCOMING_APPOINTMENTS_PER_DOCTOR: '3'
+          MAX_APPOINTMENTS_PER_DOCTOR_PER_WEEK: '3'
           BOOKING_MAX_RETRIES: '5'
           RESCHEDULE_STATE_MACHINE_ARN: !Ref RescheduleStateMachine
       Tags:
@@ -636,6 +636,26 @@ Resources:
           - arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FunctionArn}/invocations
           - FunctionArn: !GetAtt AppointmentLambda.Arn
 
+  # PATCH /appointments/{id} (reschedule) goes straight to the Reschedule Lambda
+  # so its requests, rejections and errors are logged in
+  # /aws/lambda/medislot-<env>-reschedule. API Gateway prefers an explicit method
+  # over ANY on the same resource; every other method still reaches the
+  # Appointment Lambda through AppointmentsProxyMethod.
+  AppointmentsProxyPatchMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref MediSlotApi
+      ResourceId: !Ref AppointmentsProxyResource
+      HttpMethod: PATCH
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref MediSlotApiAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub
+          - arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FunctionArn}/invocations
+          - FunctionArn: !GetAtt RescheduleLambda.Arn
+
   # =========================================================
   # LAMBDA INVOCATION PERMISSIONS
   # =========================================================
@@ -677,6 +697,15 @@ Resources:
       SourceArn: !Sub
         arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MediSlotApi}/*/*/appointments*
 
+  RescheduleApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref RescheduleLambda
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub
+        arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MediSlotApi}/*/PATCH/appointments/*
+
   AuthorizerApiPermission:
     Type: AWS::Lambda::Permission
     Properties:
@@ -715,6 +744,10 @@ Resources:
           DB_NAME: !Ref DatabaseName
           USE_SSM_SETTINGS: '1'
           SLOTS_TABLE_NAME: !Ref SlotsTableName
+          MAX_APPOINTMENTS_PER_DOCTOR_PER_WEEK: '3'
+          # Built from the name: referencing the state machine resource would be circular,
+          # because the state machine definition references this function.
+          RESCHEDULE_STATE_MACHINE_ARN: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:medislot-${Environment}-reschedule-saga
       Tags:
         - Key: Project
           Value: MediSlot
@@ -748,6 +781,7 @@ Resources:
           WAITLIST_TABLE_NAME: !Ref WaitlistTableName
           HOLD_OFFERS_TABLE_NAME: !Ref HoldOffersTableName
           MEDISLOT_WAITLIST_MAX_ACTIVE: '5'
+          MAX_APPOINTMENTS_PER_DOCTOR_PER_WEEK: '3'
       Tags:
         - Key: Project
           Value: MediSlot
@@ -1372,7 +1406,7 @@ Resources:
   # NOTE: API Gateway only publishes new routes when a NEW deployment is created.
   # CloudFormation creates one only when this logical ID changes, so bump the
   # suffix (V3 -> V4 ...) whenever routes or methods are added or changed.
-  MediSlotApiDeploymentV6:
+  MediSlotApiDeploymentV7:
     Type: AWS::ApiGateway::Deployment
     DependsOn:
       - AuthMethod
@@ -1386,6 +1420,7 @@ Resources:
       - PatientAppointmentsGetMethod
       - AppointmentsRootMethod
       - AppointmentsProxyMethod
+      - AppointmentsProxyPatchMethod
       - WaitlistRootMethod
       - WaitlistOffersProxyMethod
       - PatientMeWaitlistsGetMethod
@@ -1401,7 +1436,7 @@ Resources:
       - ApiGatewayAccount
     Properties:
       RestApiId: !Ref MediSlotApi
-      DeploymentId: !Ref MediSlotApiDeploymentV6
+      DeploymentId: !Ref MediSlotApiDeploymentV7
       StageName: !Ref Environment
       AccessLogSetting:
         DestinationArn: !GetAtt ApiGatewayAccessLogGroup.Arn

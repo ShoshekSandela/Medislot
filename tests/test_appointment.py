@@ -753,8 +753,8 @@ class ActiveLimitCursor:
             self.result = None
         elif "AS active_count" in sql_norm:
             self.result = {"active_count": self.db.active_count}
-        elif "AS doctor_active_count" in sql_norm:
-            self.result = {"doctor_active_count": 0}
+        elif "AS doctor_week_count" in sql_norm:
+            self.result = {"doctor_week_count": 0}
         else:
             raise AssertionError("booking must stop at the active-appointment limit: " + sql_norm)
 
@@ -871,8 +871,8 @@ class PatientOverlapCursor:
                                    "type_name": row.get("type_name")}
         elif "AS active_count" in sql_norm:
             self.result = {"active_count": 0}
-        elif "AS doctor_active_count" in sql_norm:
-            self.result = {"doctor_active_count": 0}
+        elif "AS doctor_week_count" in sql_norm:
+            self.result = {"doctor_week_count": 0}
         elif sql_norm.startswith("SELECT appointment_id FROM appointments WHERE patient_id = %s AND slot_id"):
             patient_id, slot_id = params
             self.result = self._first(lambda a: a["patient_id"] == patient_id and a["slot_id"] == slot_id)

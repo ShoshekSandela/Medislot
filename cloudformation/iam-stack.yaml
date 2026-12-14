@@ -421,6 +421,16 @@ Resources:
                   - ssm:GetParameter
                 Resource:
                   - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/medislot/${Environment}/reschedule/*
+        # PATCH /appointments/{id} is routed to this Lambda, which starts the saga.
+        - PolicyName: StartRescheduleSaga
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - states:StartExecution
+                Resource:
+                  - !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:medislot-${Environment}-reschedule-saga
         - PolicyName: ReschedulePublish
           PolicyDocument:
             Version: '2012-10-17'

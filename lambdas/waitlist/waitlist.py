@@ -230,13 +230,7 @@ def _insert_appointment(offer, slot, offer_id):
             )
             if int(cursor.fetchone()["n"]) >= appt.MAX_ACTIVE_APPOINTMENTS:
                 raise appt.ApiError(409, appt.ACTIVE_LIMIT_MESSAGE)
-            cursor.execute(
-                """SELECT COUNT(*) AS n FROM appointments WHERE patient_id = %s AND doctor_id = %s
-                   AND status IN ('CONFIRMED', 'BOOKED') AND start_at_ist >= %s""",
-                (patient_id, doctor_id, now_ist),
-            )
-            if int(cursor.fetchone()["n"]) >= appt.MAX_UPCOMING_APPOINTMENTS_PER_DOCTOR:
-                raise appt.ApiError(409, "You can have at most 3 upcoming appointments with the same doctor")
+            appt.enforce_weekly_doctor_limit(cursor, patient_id, doctor_id, start)
             cursor.execute(
                 """SELECT appointment_id FROM appointments WHERE patient_id = %s AND slot_id = %s
                    AND status IN ('CONFIRMED', 'BOOKED') LIMIT 1""",

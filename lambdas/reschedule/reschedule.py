@@ -101,6 +101,15 @@ def validate(state):
         raise RescheduleRejected(409, "The target slot is unavailable")
     _, target_end = appt.normalise_slot_time(target.get("endTime"))
 
+    connection = appt.connect_db()
+    try:
+        with connection.cursor() as cursor:
+            appt.enforce_weekly_doctor_limit(cursor, patient_id, doctor_id, target_start,
+                                             exclude_appointment_id=appointment_id)
+    except appt.ApiError as error:
+        raise RescheduleRejected(error.status_code, error.message)
+    finally:
+        connection.close()
 
     return {
         "appointment_id": appointment_id,
@@ -138,6 +147,10 @@ def commit_appointment(record):
     connection = appt.connect_db()
     try:
         with connection.cursor() as cursor:
+            # Lock the patient first (same order as booking) so the weekly
+            # per-doctor count cannot race a concurrent booking.
+            cursor.execute("SELECT patient_id FROM patients WHERE patient_id = %s FOR UPDATE",
+                           (record["patient_id"],))
             # Lock the appointment row. Patient appointments may overlap across doctors.
             cursor.execute(
                 "SELECT slot_id, reschedule_count, status FROM appointments WHERE appointment_id = %s FOR UPDATE",
@@ -155,6 +168,14 @@ def commit_appointment(record):
                 raise RescheduleRejected(409, "The appointment changed during rescheduling")
             if int(row["reschedule_count"]) >= MAX_RESCHEDULES_PER_APPOINTMENT:
                 raise RescheduleRejected(409, RESCHEDULE_LIMIT_MESSAGE)
+            try:
+                appt.enforce_weekly_doctor_limit(
+                    cursor, record["patient_id"], record["doctor_id"],
+                    datetime.fromisoformat(record["target_start"]),
+                    exclude_appointment_id=appointment_id,
+                )
+            except appt.ApiError as error:
+                raise RescheduleRejected(error.status_code, error.message)
             cursor.execute(
                 """UPDATE appointments
                    SET slot_id = %s, hospital_id = %s, start_at_ist = %s, end_at_ist = %s,
@@ -228,16 +249,27 @@ OPERATIONS = {
 def lambda_handler(event, context):
     if event.get("httpMethod"):
         # API Gateway entry point (PATCH /appointments/{id}). Identity comes from the authorizer.
-        from lambdas.appointment.appointment import get_auth, ApiError, response
+        from lambdas.appointment.appointment import get_auth, ApiError, get_path, response
+        request_id = getattr(context, "aws_request_id", "unknown")
         patient_id, role = get_auth(event)
+        logger.info("RESCHEDULE API REQUEST request_id=%s method=%s path=%s patient_id=%s",
+                    request_id, event.get("httpMethod"), get_path(event), patient_id)
         try:
             if not patient_id:
                 raise ApiError(401, "Authentication is required")
             if role != "patient":
                 raise ApiError(403, "Only patients can reschedule their appointments")
-            return start_reschedule(event, patient_id)
+            result = start_reschedule(event, patient_id)
+            logger.info("RESCHEDULE API ACCEPTED request_id=%s status=%s",
+                        request_id, result.get("statusCode"))
+            return result
         except ApiError as error:
+            logger.warning("RESCHEDULE API REJECTED request_id=%s status=%s reason=%s",
+                           request_id, error.status_code, error.message)
             return response(error.status_code, {"message": error.message})
+        except Exception:
+            logger.exception("RESCHEDULE API FAILED request_id=%s", request_id)
+            return response(500, {"message": "Internal server error"})
     operation = event.get("operation")
     state = event.get("input") or {}
     logger.info("RESCHEDULE operation=%s correlation_id=%s",
@@ -295,7 +327,8 @@ def start_reschedule(event, patient_id, *, client=None, state_machine_arn=None):
     try:
         with connection.cursor() as cursor:
             cursor.execute(
-                "SELECT patient_id, status, reschedule_count FROM appointments WHERE appointment_id = %s",
+                "SELECT patient_id, status, reschedule_count, start_at_ist "
+                "FROM appointments WHERE appointment_id = %s",
                 (appointment_id,),
             )
             appointment = cursor.fetchone()

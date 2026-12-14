@@ -403,7 +403,7 @@ Resources:
             {"type": "metric", "x": 12, "y": 30, "width": 12, "height": 6,
              "properties": {"title": "Notifications dispatched and no-shows", "region": "${AWS::Region}", "stat": "Sum", "period": 300,
                "metrics": [["MediSlot/Bookings", "NotificationsDispatched", "Environment", "${Environment}"],
-                           ["MediSlot/Bookings", "NoShowRate", "Environment", "${Environment}"]]}},
+                           ["MediSlot/Bookings", "NoShowRate", "Environment", "${Environment}", {"stat": "Average"}]]}},
             {"type": "metric", "x": 0, "y": 36, "width": 12, "height": 6,
              "properties": {"title": "RDS CPU, connections and free storage", "region": "${AWS::Region}", "period": 300,
                "metrics": [["AWS/RDS", "CPUUtilization", "DBInstanceIdentifier", "${DatabaseInstanceIdentifier}"],
@@ -434,7 +434,10 @@ Resources:
                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:medislot-${Environment}-reschedule-compensated",
                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:medislot-${Environment}-reschedule-reconciliation",
                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:medislot-${Environment}-api-5xx-rate",
-                 "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:medislot-${Environment}-rds-cpu"
+                 "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:medislot-${Environment}-rds-cpu",
+                 "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:medislot-${Environment}-slots-conditional-failures",
+                 "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:medislot-${Environment}-appointment-error-rate",
+                 "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:medislot-${Environment}-reschedule-error-rate"
                ]}}
           ]
         }

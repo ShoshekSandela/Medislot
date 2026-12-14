@@ -46,9 +46,14 @@ ACTIVE_LIMIT_MESSAGE = (
     f"You already have {MAX_ACTIVE_APPOINTMENTS} active appointments, which is the maximum allowed. "
     "Please cancel an upcoming appointment, or wait until one is completed, before booking another."
 )
-MAX_UPCOMING_APPOINTMENTS_PER_DOCTOR = int(
-    os.environ.get("MAX_UPCOMING_APPOINTMENTS_PER_DOCTOR", "3")
-)
+# Business rule: a patient may have at most N appointments with the same doctor
+# in one calendar week (Monday 00:00 to Sunday 23:59 IST), counted by the week
+# the appointment STARTS in. Cancelled appointments do not count; completed and
+# no-show appointments in that week do, because they used the doctor's time.
+MAX_APPOINTMENTS_PER_DOCTOR_PER_WEEK = max(1, int(
+    os.environ.get("MAX_APPOINTMENTS_PER_DOCTOR_PER_WEEK", "3")
+))
+WEEKLY_LIMIT_STATUSES = ("CONFIRMED", "BOOKED", "COMPLETED", "NO_SHOW")
 IDEMPOTENCY_TTL_SECONDS = 24 * 60 * 60
 
 secrets_client = boto3.client("secretsmanager", region_name=REGION)
@@ -151,6 +156,47 @@ def normalise_slot_time(value):
         parsed = parsed.replace(tzinfo=IST)
     parsed = parsed.astimezone(IST).replace(microsecond=0)
     return parsed.isoformat(timespec="seconds"), parsed.replace(tzinfo=None)
+
+
+def ist_week_bounds(start_at_ist):
+    """Return [Monday 00:00, next Monday 00:00) in IST for a naive IST datetime."""
+    week_start = datetime.combine(
+        (start_at_ist - timedelta(days=start_at_ist.weekday())).date(), datetime.min.time()
+    )
+    return week_start, week_start + timedelta(days=7)
+
+
+def weekly_doctor_limit_message(week_start):
+    week_end = week_start + timedelta(days=6)
+    return (
+        f"You can book at most {MAX_APPOINTMENTS_PER_DOCTOR_PER_WEEK} appointments with the same "
+        f"doctor in one week (Monday to Sunday). The week of {week_start:%d %b} to "
+        f"{week_end:%d %b %Y} is already full. Please choose a slot in another week."
+    )
+
+
+def enforce_weekly_doctor_limit(cursor, patient_id, doctor_id, start_at_ist, exclude_appointment_id=None):
+    """Raise 409 when the patient already has the weekly maximum with this doctor.
+
+    Callers must already hold the patient row lock (SELECT ... FOR UPDATE) so
+    two concurrent requests cannot both pass the count.
+    """
+    week_start, week_end = ist_week_bounds(start_at_ist)
+    placeholders = ", ".join(["%s"] * len(WEEKLY_LIMIT_STATUSES))
+    sql = (
+        "SELECT COUNT(*) AS doctor_week_count FROM appointments "
+        "WHERE patient_id = %s AND doctor_id = %s "
+        f"AND status IN ({placeholders}) "
+        "AND start_at_ist >= %s AND start_at_ist < %s"
+    )
+    params = [int(patient_id), int(doctor_id), *WEEKLY_LIMIT_STATUSES, week_start, week_end]
+    if exclude_appointment_id is not None:
+        sql += " AND appointment_id <> %s"
+        params.append(int(exclude_appointment_id))
+    cursor.execute(sql, tuple(params))
+    count = int((cursor.fetchone() or {}).get("doctor_week_count") or 0)
+    if count >= MAX_APPOINTMENTS_PER_DOCTOR_PER_WEEK:
+        raise ApiError(409, weekly_doctor_limit_message(week_start))
 
 
 def emit_metric(name, value=1, dimensions=None, unit="Count"):
@@ -767,21 +813,7 @@ def book_appointment(event, patient_id, request_id):
                 if active_count >= MAX_ACTIVE_APPOINTMENTS:
                     raise ApiError(409, ACTIVE_LIMIT_MESSAGE)
 
-                cursor.execute(
-                    """SELECT COUNT(*) AS doctor_active_count
-                       FROM appointments
-                       WHERE patient_id = %s
-                         AND doctor_id = %s
-                         AND status IN ('CONFIRMED', 'BOOKED')
-                         AND start_at_ist >= %s""",
-                    (patient_id, doctor_id, now_ist),
-                )
-                doctor_active_count = int(cursor.fetchone()["doctor_active_count"])
-                if doctor_active_count >= MAX_UPCOMING_APPOINTMENTS_PER_DOCTOR:
-                    raise ApiError(
-                        409,
-                        "You can have at most 3 upcoming appointments with the same doctor",
-                    )
+                enforce_weekly_doctor_limit(cursor, patient_id, doctor_id, mysql_start)
 
                 cursor.execute(
                     """SELECT appointment_id FROM appointments

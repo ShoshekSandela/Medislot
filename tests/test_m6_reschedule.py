@@ -46,9 +46,23 @@ class FakeCursor:
         if sql_norm.startswith("SELECT * FROM appointments"):
             row = self.db.rows.get(params[0])
             self.result = dict(row) if row else None
-        elif sql_norm.startswith("SELECT patient_id, status, reschedule_count FROM appointments"):
+        elif sql_norm.startswith("SELECT patient_id, status, reschedule_count, start_at_ist FROM appointments"):
+            # Return ONLY the selected columns, like MySQL. Returning the whole
+            # row here once hid a production bug (start_at_ist not selected).
             row = self.db.rows.get(params[0])
-            self.result = dict(row) if row else None
+            cols = ("patient_id", "status", "reschedule_count", "start_at_ist")
+            self.result = {c: row[c] for c in cols} if row else None
+        elif "AS doctor_week_count" in sql_norm:
+            patient_id, doctor_id, *rest = params
+            statuses = rest[:4]
+            week_start, week_end = rest[4], rest[5]
+            exclude_id = rest[6] if len(rest) > 6 else None
+            self.db.week_queries.append(params)
+            self.result = {"doctor_week_count": sum(
+                1 for r in self.db.rows.values()
+                if r["patient_id"] == patient_id and r["doctor_id"] == doctor_id
+                and r["status"] in statuses and week_start <= r["start_at_ist"] < week_end
+                and r["appointment_id"] != exclude_id)}
         elif sql_norm.startswith("SELECT slot_id, reschedule_count, status FROM appointments"):
             row = self.db.rows.get(params[0])
             self.result = dict(row) if row else None
@@ -83,6 +97,7 @@ class FakeDB:
         self.rows = {appointment_row["appointment_id"]: appointment_row}
         self.fail_commit = False
         self.commits = 0
+        self.week_queries = []
 
     def connect(self):
         db = self

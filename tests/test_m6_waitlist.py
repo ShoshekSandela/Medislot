@@ -377,6 +377,8 @@ def test_accepting_offer_that_overlaps_another_doctors_appointment_is_allowed(mo
                 self.result = {"patient_id": 7, "account_status": "ACTIVE"}
             elif "COUNT(*) AS n" in sql_norm:
                 self.result = {"n": 0}
+            elif "AS doctor_week_count" in sql_norm:
+                self.result = {"doctor_week_count": 0}
             elif sql_norm.startswith("SELECT appointment_id FROM appointments"):
                 self.result = None
             elif sql_norm.startswith("SELECT consultation_fee FROM consultation_types"):
