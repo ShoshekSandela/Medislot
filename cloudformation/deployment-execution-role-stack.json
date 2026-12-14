@@ -150,7 +150,18 @@
                 "kms:GenerateDataKeyWithoutPlaintext",
                 "kms:ReEncryptFrom",
                 "kms:ReEncryptTo",
-                "kms:ListAliases"
+                "kms:ListAliases",
+                "kms:CreateKey",
+                "kms:PutKeyPolicy",
+                "kms:CreateAlias",
+                "kms:UpdateAlias",
+                "kms:EnableKeyRotation",
+                "kms:TagResource",
+                "kms:ListResourceTags",
+                "kms:GetKeyPolicy",
+                "kms:DeleteAlias",
+                "kms:DisableKeyRotation",
+                "kms:UntagResource"
               ],
               "Resource": [
                 "*"
