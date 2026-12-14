@@ -175,20 +175,6 @@
               "Resource": [
                 "*"
               ]
-            },
-            {
-              "Sid": "RetireExistingMediSlotAlarmKey",
-              "Effect": "Allow",
-              "Action": [
-                "kms:DescribeKey",
-                "kms:ScheduleKeyDeletion",
-                "kms:CancelKeyDeletion",
-                "kms:DeleteAlias"
-              ],
-              "Resource": [
-                "arn:aws:kms:ap-southeast-2:781367205551:key/434b60ab-995c-4065-852d-9d944bf7811b",
-                "arn:aws:kms:ap-southeast-2:781367205551:alias/medislot-dev-alarms"
-              ]
             }
           ]
         }
@@ -800,6 +786,42 @@
         },
         "Roles": [
           "MediSlot-GitHubActions-Role"
+        ]
+      }
+    },
+    "ExecPolicyRetireLegacyAlarmKey": {
+      "Type": "AWS::IAM::ManagedPolicy",
+      "Properties": {
+        "Description": "Temporary, narrowly scoped permission for CloudFormation to retire the legacy MediSlot alarm CMK during migration.",
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "DescribeAndRetireOnlyLegacyAlarmKey",
+              "Effect": "Allow",
+              "Action": [
+                "kms:DescribeKey",
+                "kms:ScheduleKeyDeletion",
+                "kms:CancelKeyDeletion"
+              ],
+              "Resource": {
+                "Fn::Sub": "arn:aws:kms:${AWS::Region}:${AWS::AccountId}:key/434b60ab-995c-4065-852d-9d944bf7811b"
+              }
+            },
+            {
+              "Sid": "DeleteOnlyLegacyAlarmAlias",
+              "Effect": "Allow",
+              "Action": "kms:DeleteAlias",
+              "Resource": {
+                "Fn::Sub": "arn:aws:kms:${AWS::Region}:${AWS::AccountId}:alias/medislot-dev-alarms"
+              }
+            }
+          ]
+        },
+        "Roles": [
+          {
+            "Ref": "MediSlotCloudFormationExecutionRole"
+          }
         ]
       }
     }
