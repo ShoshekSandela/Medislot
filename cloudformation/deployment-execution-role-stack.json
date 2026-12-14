@@ -625,7 +625,7 @@
             "Ref": "ExecPolicyIdentity"
           },
           {
-            "Ref": "ExecPolicyRetireLegacyAlarmKey"
+            "Ref": "ExecPolicyKmsKeyManagement"
           }
         ],
         "Tags": [
@@ -792,15 +792,36 @@
         ]
       }
     },
-    "ExecPolicyRetireLegacyAlarmKey": {
+    "ExecPolicyKmsKeyManagement": {
       "Type": "AWS::IAM::ManagedPolicy",
       "Properties": {
-        "Description": "Temporary, narrowly scoped permission for CloudFormation to retire the legacy MediSlot alarm CMK during migration.",
+        "Description": "Execution role: MediSlot customer-managed KMS keys and narrowly scoped legacy alarm-key retirement",
         "PolicyDocument": {
           "Version": "2012-10-17",
           "Statement": [
             {
-              "Sid": "DescribeAndRetireOnlyLegacyAlarmKey",
+              "Sid": "ManageMediSlotCustomerManagedKmsKeys",
+              "Effect": "Allow",
+              "Action": [
+                "kms:CreateKey",
+                "kms:DescribeKey",
+                "kms:PutKeyPolicy",
+                "kms:GetKeyPolicy",
+                "kms:TagResource",
+                "kms:UntagResource",
+                "kms:ListResourceTags",
+                "kms:CreateAlias",
+                "kms:UpdateAlias",
+                "kms:DeleteAlias",
+                "kms:EnableKeyRotation",
+                "kms:DisableKeyRotation",
+                "kms:CreateGrant",
+                "kms:ListAliases"
+              ],
+              "Resource": "*"
+            },
+            {
+              "Sid": "RetireOnlyLegacyMediSlotAlarmKey",
               "Effect": "Allow",
               "Action": [
                 "kms:DescribeKey",
@@ -812,7 +833,7 @@
               }
             },
             {
-              "Sid": "DeleteOnlyLegacyAlarmAlias",
+              "Sid": "DeleteOnlyLegacyMediSlotAlarmAlias",
               "Effect": "Allow",
               "Action": "kms:DeleteAlias",
               "Resource": {
