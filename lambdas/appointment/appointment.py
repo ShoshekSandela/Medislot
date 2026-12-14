@@ -960,7 +960,95 @@ def calculate_refund_tier(appointment_start, now, tiers):
     return tiers[-1]
 
 
-def cancel_appointment(appointment_id, caller_id, role):
+def _doctor_cancel_closes_slot(appointment_id, doctor_id, reason):
+    """Decide whether a doctor's cancel of one appointment closes its whole slot.
+
+    It does when the doctor is clearing time for a blackout, or when the slot has
+    a single seat (cancelling its booking is cancelling the slot). Either way the
+    waitlist is cancelled and notified instead of being offered the seat. A
+    multi-seat slot (health camp) cancelled for another reason keeps the existing
+    behaviour: the one seat is freed and offered to the waitlist.
+
+    Returns (appointment_row, slot_time) to delegate, or None to use the normal path.
+    """
+    connection = connect_db()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """SELECT appointment_id, doctor_id, slot_id, start_at_ist, status, consultation_fee
+                   FROM appointments WHERE appointment_id = %s""",
+                (appointment_id,),
+            )
+            row = cursor.fetchone()
+    finally:
+        connection.close()
+    if not row or int(row["doctor_id"]) != int(doctor_id):
+        return None  # the normal path returns the 404
+    slot_time = appointment_slot_time(row)
+    try:
+        slot = get_slot(doctor_id, slot_time)
+    except ApiError:
+        return None
+    status = str(row["status"]).upper()
+    if status in {"BOOKED", "CONFIRMED"}:
+        if row["start_at_ist"] <= datetime.now(IST).replace(tzinfo=None):
+            return None  # the normal path returns the 409
+        capacity = max(1, int(slot.get("capacity") or 1))
+        if reason == "BLACKOUT" or capacity == 1:
+            return row, slot_time
+        return None
+    # A retry after a slot cancellation stopped part-way: finish the clean-up.
+    if status == "CANCELLED_BY_DOCTOR" and str(slot.get("status", "")).upper() in {
+        "SLOT_CANCELLED_BY_DOCTOR", "CANCELLING",
+    }:
+        return row, slot_time
+    return None
+
+
+def _cancel_by_closing_slot(appointment_id, doctor_id, reason, row, slot_time):
+    already_cancelled = str(row["status"]).upper() == "CANCELLED_BY_DOCTOR"
+    outcome = cancel_doctor_slot_at(doctor_id, slot_time, reason=reason)
+    fee = Decimal(str(row.get("consultation_fee") or "0.00"))
+    mine = next((item for item in outcome["appointments"]
+                 if int(item["appointment_id"]) == int(appointment_id)), None)
+    if mine is None:
+        # Cancelled by someone else in the meantime (e.g. the patient): report
+        # this appointment's own ledger entry through the normal path.
+        return None
+    logger.info(
+        "DOCTOR CANCEL CLOSED SLOT appointment_id=%s slot_id=%s reason=%s cancelled=%s waitlist=%s",
+        appointment_id, outcome.get("slot_id"), reason or "SLOT_CANCELLED",
+        outcome.get("cancelled_appointments"), outcome.get("waitlist_cleanup"),
+    )
+    # Same response shape as a normal cancellation, plus what else changed.
+    return {
+        "appointment_id": appointment_id,
+        "status": "CANCELLED_BY_DOCTOR",
+        "cancellation_type": "DOCTOR",
+        "refund_tier": "DOCTOR_FULL",
+        "original_fee": str(fee),
+        "refund_percentage": "100",
+        "deduction_percentage": "0",
+        "refund_amount": str(mine["refund_amount"]),
+        "already_cancelled": already_cancelled,
+        "slot_cancelled": True,
+        "cancelled_appointments": outcome.get("cancelled_appointments", 0),
+        "waitlist_cleanup": outcome.get("waitlist_cleanup"),
+    }
+
+
+def cancel_appointment(appointment_id, caller_id, role, reason=None):
+    if role == "doctor":
+        closing = _doctor_cancel_closes_slot(appointment_id, caller_id, reason)
+        if closing:
+            result = _cancel_by_closing_slot(appointment_id, caller_id, reason, *closing)
+            if result is not None:
+                return result
+    return _cancel_single_appointment(appointment_id, caller_id, role)
+
+
+def _cancel_single_appointment(appointment_id, caller_id, role):
+    """Cancel one appointment and free its seat for the waitlist (unchanged behaviour)."""
     connection = connect_db()
     already_cancelled = False
     try:
@@ -1099,9 +1187,19 @@ def cancel_appointment(appointment_id, caller_id, role):
     return result
 
 
+DOCTOR_CANCEL_REASONS = {"BLACKOUT"}
+
+
 def cancel_doctor_slot(event, doctor_id):
     body = parse_body(event)
-    slot_time, mysql_slot_time = normalise_slot_time(body.get("slot_time"))
+    reason = str(body.get("reason") or "").upper()
+    return cancel_doctor_slot_at(doctor_id, body.get("slot_time"),
+                                 reason=reason if reason in DOCTOR_CANCEL_REASONS else None)
+
+
+def cancel_doctor_slot_at(doctor_id, slot_time_value, reason=None):
+    """Cancel every booking in one slot, close the slot and clear its waitlist."""
+    slot_time, mysql_slot_time = normalise_slot_time(slot_time_value)
     if mysql_slot_time <= datetime.now(IST).replace(tzinfo=None):
         raise ApiError(409, "A slot in the past cannot be cancelled")
 
@@ -1237,7 +1335,8 @@ def cancel_doctor_slot(event, doctor_id):
     # waitlist entries and invalidate any outstanding hold offers for this slot.
     try:
         from lambdas.waitlist import waitlist as waitlist_service
-        waitlist_cleanup = waitlist_service.cancel_for_doctor_slot(slot_id)
+        waitlist_cleanup = waitlist_service.cancel_for_doctor_slot(
+            slot_id, reason="BLACKOUT" if reason == "BLACKOUT" else "SLOT_CANCELLED")
     except Exception:
         logger.exception("Could not clean waitlist for doctor-cancelled slot slot_id=%s", slot_id)
         raise ApiError(503, "Appointments were cancelled, but the waitlist could not be cleared. Retry this request.")
@@ -1255,6 +1354,8 @@ def cancel_doctor_slot(event, doctor_id):
             "deduction_percentage": "0",
             "refund_tier": "DOCTOR_FULL",
         }
+        if reason:
+            detail["reason"] = reason
         if item["appointment_id"] in newly_cancelled_ids:
             emit_metric("CancellationsByTier", 1, {
                 "Tier": "DOCTOR_FULL", "CancellationType": "DOCTOR",
@@ -1624,7 +1725,16 @@ def lambda_handler(event, context):
                 raise ApiError(400, "appointment_id must be an integer")
             if appointment_id <= 0:
                 raise ApiError(400, "appointment_id must be positive")
-            result = cancel_appointment(appointment_id, caller_id, role)
+            reason = None
+            if role == "doctor":
+                # Optional; a missing or unreadable body keeps the normal cancel.
+                try:
+                    reason = str(parse_body(event).get("reason") or "").upper() or None
+                except ApiError:
+                    reason = None
+                if reason not in DOCTOR_CANCEL_REASONS:
+                    reason = None
+            result = cancel_appointment(appointment_id, caller_id, role, reason=reason)
             return response(200, {
                 "message": "Appointment cancelled successfully",
                 "cancellation": result,

@@ -85,7 +85,9 @@ def issue_for_freed_seat(detail, *, repo=None, store=None, now_epoch=None, publi
         slot_id=str(detail["slot_id"]),
         doctor_id=int(detail["doctor_id"]),
         slot_time=str(detail["slot_time"]),
-        hold_token=f"freed:{detail['appointment_id']}",
+        # Publishers that can free the same appointment's seat more than once
+        # (a reschedule) send their own token; cancellations keep the original one.
+        hold_token=str(detail.get("hold_token") or f"freed:{detail['appointment_id']}"),
         now_epoch=now_epoch,
         publish=publish,
     )

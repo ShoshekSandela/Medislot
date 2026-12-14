@@ -1432,6 +1432,25 @@ def availability(connection, doctor_id, method, data, item_id=None):
 
 
 @log_execution
+def cancel_blackout_waitlists(doctor_id, start_at_ist, end_at_ist):
+    """Cancel (and notify) the waitlists of slots inside a newly saved blackout.
+
+    Booked appointments are already blocked by the conflict check above; this
+    covers slots that are full only because a seat is held for a waitlist offer.
+    Runs only where the Lambda is wired to the waitlist tables, and never fails
+    the blackout, which is already saved.
+    """
+    if not os.environ.get("WAITLIST_TABLE_NAME"):
+        return None
+    try:
+        from lambdas.waitlist import waitlist as waitlist_service
+        return waitlist_service.cancel_for_doctor_window(
+            doctor_id, start_at_ist, end_at_ist, reason="BLACKOUT")
+    except Exception:
+        logger.exception("Blackout saved but its waitlists could not be cleared doctor_id=%s", doctor_id)
+        return {"error": "Waitlist clean-up failed; see the doctor Lambda logs."}
+
+
 def blackouts(connection, doctor_id, method, data, item_id=None):
     with connection.cursor() as cursor:
         if method == "GET":
@@ -1527,10 +1546,12 @@ def blackouts(connection, doctor_id, method, data, item_id=None):
             except ValueError:
                 span = 1
             generation = refresh_generated_slots(doctor_id, start_day, max(1, min(span, 90)))
+            waitlist_cleanup = cancel_blackout_waitlists(doctor_id, data["start_at_ist"], data["end_at_ist"])
             return response(201, {
                 "message": "Blackout created",
                 "blackout_id": blackout_id,
                 "slot_generation": generation,
+                "waitlist_cleanup": waitlist_cleanup,
             })
 
         if method == "DELETE" and item_id:

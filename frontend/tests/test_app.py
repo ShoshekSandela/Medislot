@@ -314,3 +314,31 @@ def test_booking_history_shows_reschedules_used_out_of_allowed(client, monkeypat
     assert 'title="Rescheduled 1 of 2 allowed times"' in html
     assert html.count("reschedule-count-pill") == 1, "never-rescheduled bookings show no badge"
     assert ">1 time<" not in html
+
+
+def test_blackout_conflict_cancel_sends_blackout_reason_and_reports_waitlist(client, monkeypatch):
+    import app.blueprints.doctor as doctor_bp
+    posted = []
+    _doctor_login(client)
+    monkeypatch.setattr(doctor_bp, "post", lambda path, body, **k: posted.append((path, body)) or {
+        "cancellation": {"refund_amount": "1000.00", "refund_percentage": "100", "slot_cancelled": True,
+                         "cancelled_appointments": 1,
+                         "waitlist_cleanup": {"removed_waitlists": 2, "notified_patients": 2}}})
+    response = client.post("/doctor/blackouts/conflicts/100/cancel", headers={"Accept": "application/json"})
+    assert posted == [("/appointments/100/cancel", {"reason": "BLACKOUT"})]
+    message = response.get_json()["message"]
+    assert message.startswith("Appointment cancelled successfully. Refund recorded: ₹1000.00 (100%).")
+    assert "2 waitlisted patient(s) were removed and notified." in message
+
+
+def test_doctor_cancel_messages_are_unchanged_when_no_slot_was_closed(client, monkeypatch):
+    import app.blueprints.doctor as doctor_bp
+    _doctor_login(client)
+    monkeypatch.setattr(doctor_bp, "post", lambda path, body, **k: {
+        "cancellation": {"refund_amount": "500.00", "refund_percentage": "100"}})
+    json_message = client.post("/doctor/blackouts/conflicts/7/cancel",
+                               headers={"Accept": "application/json"}).get_json()["message"]
+    assert json_message == "Appointment cancelled successfully. Refund recorded: ₹500.00 (100%)."
+    page = client.post("/doctor/appointments/7/cancel", follow_redirects=True).get_data(as_text=True)
+    assert "Appointment cancelled. Refund recorded: ₹500.00 (100% of the consultation fee)." in page
+    assert "waitlisted patient" not in page

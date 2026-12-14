@@ -37,7 +37,8 @@ def roles_for(detail_type, detail):
         return ["patient", "doctor"]
     if detail_type == "AppointmentCancelled":
         return ["patient", "doctor"]
-    if detail_type in {"WaitlistOfferIssued", "WaitlistOfferExpired", "WaitlistJoined"}:
+    if detail_type in {"WaitlistOfferIssued", "WaitlistOfferExpired", "WaitlistJoined",
+                       "WaitlistCancelledByDoctor"}:
         # Waitlist messages are patient-specific and must not be sent to the doctor.
         return ["patient"]
     if detail_type == "ReminderDue":
@@ -50,6 +51,9 @@ def reference_for(detail_type, detail):
         return f"waitlist-{detail['patient_id']}-{detail['slot_id']}-{detail.get('joined_at', '')}"
     if detail_type in {"WaitlistOfferIssued", "WaitlistOfferExpired"}:
         return f"offer-{detail['offer_id']}"
+    if detail_type == "WaitlistCancelledByDoctor":
+        # One email per waitlist entry, however often the clean-up is retried.
+        return f"waitlist-cancel-{detail['patient_id']}-{detail['waitlist_sort_key']}"
     return f"appt-{detail['appointment_id']}"
 
 

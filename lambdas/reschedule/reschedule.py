@@ -211,7 +211,19 @@ def publish_rescheduled(record):
         "end_at_ist": record["target_end"],
         "reschedule_count": record["reschedule_count"] + 1,
     })
-    return {"published": True}
+    # The original seat was released earlier in the saga; offer it to the
+    # waitlist exactly as a cancellation does (15-minute hold, then the next
+    # patient). The token is unique per reschedule hop, so a retried step never
+    # holds a second seat, and a later cancel of this appointment still counts.
+    seat_freed = appt.publish_event("SlotSeatFreed", {
+        "slot_id": record["original_slot_id"],
+        "doctor_id": record["doctor_id"],
+        "slot_time": record["original_key"]["slotTime"],
+        "appointment_id": record["appointment_id"],
+        "freed_seats": 1,
+        "hold_token": f"rescheduled:{record['appointment_id']}:{record['reschedule_count']}",
+    })
+    return {"published": True, "seat_freed_published": seat_freed is not False}
 
 
 def compensate_target(record):

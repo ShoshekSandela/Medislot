@@ -420,7 +420,7 @@ def test_doctor_cancelled_slot_removes_waitlist_and_invalidates_pending_offer(en
 
     result = wl.cancel_for_doctor_slot(env["slot_id"], repo=env["repo"])
 
-    assert result == {"removed_waitlists": 2, "cancelled_offers": 1}
+    assert result == {"removed_waitlists": 2, "cancelled_offers": 1, "notified_patients": 2}
     assert all(e["status"] == "CANCELLED_BY_DOCTOR"
                for e in env["repo"].entries_for_slot(env["slot_id"]))
     assert env["repo"].get_offer("offer-doctor-cancel")["offerStatus"] == "CANCELLED"

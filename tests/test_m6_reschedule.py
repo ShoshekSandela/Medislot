@@ -190,7 +190,8 @@ def test_successful_reschedule_moves_patient_and_frees_original(world):
     assert world["db"].rows[1]["slot_id"] == TARGET_SLOT_ID
     assert world["db"].rows[1]["reschedule_count"] == 1
     assert counts(world) == (0, 1)
-    assert [name for name, _ in world["events"]] == ["AppointmentRescheduled"]
+    # The freed original seat is offered to that slot's waitlist.
+    assert [name for name, _ in world["events"]] == ["AppointmentRescheduled", "SlotSeatFreed"]
 
 
 def test_forced_release_failure_compensates_and_patient_keeps_one_appointment(world):

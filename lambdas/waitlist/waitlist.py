@@ -150,21 +150,114 @@ def leave(patient_id, slot_id):
     raise appt.ApiError(404, "You are not on the waitlist for this slot")
 
 
-def cancel_for_doctor_slot(slot_id, *, repo=None):
-    """Remove every active waitlist entry and invalidate pending offers for a doctor-cancelled slot."""
+WAITLIST_CANCEL_REASONS = {"SLOT_CANCELLED", "BLACKOUT"}
+
+
+def cancel_for_doctor_slot(slot_id, *, repo=None, store=None, reason=None, publish=None):
+    """Remove every active waitlist entry and invalidate pending offers for a doctor-cancelled slot.
+
+    Each patient whose entry is cancelled gets a WaitlistCancelledByDoctor event
+    (one email). Seats held for cancelled offers are released so no capacity is
+    left stranded. Safe to run again: only entries/offers still active change,
+    so a retry never notifies the same patient twice.
+    """
     repo = repo or get_repo()
+    reason = str(reason or "SLOT_CANCELLED").upper()
+    if reason not in WAITLIST_CANCEL_REASONS:
+        reason = "SLOT_CANCELLED"
+    publish = publish or appt.publish_event
     cancelled_entries = 0
     cancelled_offers = 0
+    notified = 0
+    end_time = None
+    try:
+        slot = (store or get_store()).get(parse_slot_id(slot_id))
+        end_time = (slot or {}).get("endTime")
+    except Exception:  # the email is still useful without the end time
+        logger.warning("Slot lookup for waitlist cancellation failed slot_id=%s", slot_id, exc_info=True)
     for entry in repo.entries_for_slot(slot_id):
         status = str(entry.get("status", "")).upper()
         if status in ACTIVE and repo.set_waitlist_status(
             entry["patientId"], entry["waitlistSortKey"], status, "CANCELLED_BY_DOCTOR"
         ):
             cancelled_entries += 1
+            detail = {
+                "patient_id": int(entry["patientId"]),
+                "doctor_id": int(entry.get("doctorId") or parse_slot_id(slot_id)["doctorId"]),
+                "slot_id": slot_id,
+                "slot_time": entry.get("slotTime"),
+                "start_at_ist": entry.get("slotTime"),
+                "waitlist_sort_key": entry["waitlistSortKey"],
+                "previous_status": status,
+                "reason": reason,
+            }
+            if end_time:
+                detail["end_at_ist"] = end_time
+            try:
+                if publish("WaitlistCancelledByDoctor", detail) is not False:
+                    notified += 1
+            except Exception:  # the entry is cancelled; a missed email must not undo that
+                logger.warning("WaitlistCancelledByDoctor could not be published slot_id=%s", slot_id,
+                               exc_info=True)
     for offer in repo.pending_offers_for_slot(slot_id):
         if repo.set_offer_status(offer["offerId"], "PENDING", "CANCELLED"):
             cancelled_offers += 1
-    return {"removed_waitlists": cancelled_entries, "cancelled_offers": cancelled_offers}
+            if offer.get("holdToken"):
+                try:
+                    key = {"doctorId": str(offer["doctorId"]), "slotTime": offer["slotTime"]}
+                    seats.release_hold(store or get_store(), key, f"hold-release:{offer['holdToken']}")
+                except Exception:
+                    logger.warning("Held seat could not be released offer_id=%s", offer["offerId"],
+                                   exc_info=True)
+    return {"removed_waitlists": cancelled_entries, "cancelled_offers": cancelled_offers,
+            "notified_patients": notified}
+
+
+def cancel_for_doctor_window(doctor_id, start_at, end_at, *, reason="BLACKOUT", repo=None, store=None,
+                             publish=None, slots_in_range=None):
+    """Cancel the waitlists of every slot of this doctor that overlaps [start_at, end_at).
+
+    Used when a blackout is saved. A slot can be full because of a held offer
+    with no bookings, which the blackout conflict check does not see.
+    """
+    _, start = appt.normalise_slot_time(start_at)
+    _, end = appt.normalise_slot_time(end_at)
+    lower = (start - timedelta(days=1)).replace(tzinfo=appt.IST).isoformat(timespec="seconds")
+    upper = end.replace(tzinfo=appt.IST).isoformat(timespec="seconds")
+    slots = (slots_in_range or _query_doctor_slots)(doctor_id, lower, upper)
+    totals = {"slots_checked": 0, "removed_waitlists": 0, "cancelled_offers": 0, "notified_patients": 0}
+    for slot in slots:
+        if not slot.get("slotId"):
+            continue
+        _, slot_start = appt.normalise_slot_time(slot["slotTime"])
+        slot_end = slot_start
+        if slot.get("endTime"):
+            _, slot_end = appt.normalise_slot_time(slot["endTime"])
+        if slot_end <= slot_start:
+            slot_end = slot_start + timedelta(seconds=1)
+        # Half-open intervals, the same rule as booking: touching edges do not overlap.
+        if not (slot_start < end and slot_end > start):
+            continue
+        totals["slots_checked"] += 1
+        result = cancel_for_doctor_slot(str(slot["slotId"]), repo=repo, store=store, reason=reason,
+                                        publish=publish)
+        for name in ("removed_waitlists", "cancelled_offers", "notified_patients"):
+            totals[name] += result[name]
+    return totals
+
+
+def _query_doctor_slots(doctor_id, lower, upper):
+    from boto3.dynamodb.conditions import Key
+    table = boto3.resource("dynamodb", region_name=REGION).Table(SLOTS_TABLE_NAME)
+    kwargs = {"KeyConditionExpression": Key("doctorId").eq(str(doctor_id))
+              & Key("slotTime").between(lower, upper)}
+    items = []
+    while True:
+        page = table.query(**kwargs)
+        items.extend(page.get("Items", []))
+        if not page.get("LastEvaluatedKey"):
+            return items
+        kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
 
 
 def list_for_patient(patient_id):

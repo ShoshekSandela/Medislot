@@ -234,6 +234,8 @@ Resources:
           DB_NAME: !Ref DatabaseName
           PROFILE_PHOTOS_BUCKET: !Ref ProfilePhotosBucketName
           SLOTS_TABLE_NAME: !Ref SlotsTableName
+          WAITLIST_TABLE_NAME: !Ref WaitlistTableName
+          HOLD_OFFERS_TABLE_NAME: !Ref HoldOffersTableName
           SLOT_MATERIALIZER_FUNCTION_NAME: !Sub medislot-${Environment}-slot-materializer
       Tags:
         - Key: Project
@@ -307,6 +309,8 @@ Resources:
           DB_NAME: !Ref DatabaseName
           SLOTS_TABLE_NAME: !Ref SlotsTableName
           IDEMPOTENCY_TABLE_NAME: !Ref IdempotencyTableName
+          WAITLIST_TABLE_NAME: !Ref WaitlistTableName
+          HOLD_OFFERS_TABLE_NAME: !Ref HoldOffersTableName
           REFUND_TIERS_PARAMETER: !Sub /medislot/${Environment}/refund/tiers
           MAX_ACTIVE_APPOINTMENTS_PER_PATIENT: '3'
           MAX_APPOINTMENTS_PER_DOCTOR_PER_WEEK: '3'

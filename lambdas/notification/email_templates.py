@@ -148,6 +148,8 @@ def _message(role, event_type, detail, summary):
         if is_patient:
             reason = (" by the doctor" if by == "DOCTOR" else " at your request" if by == "PATIENT" else "")
             lines = [f"Your appointment with {doctor} on {date_text} has been cancelled{reason}."]
+            if by == "DOCTOR" and str(detail.get("reason") or "").upper() == "BLACKOUT":
+                lines.append("The doctor has also blocked this time (blackout), so this slot will not be available to book again.")
             if by == "DOCTOR":
                 lines.append("We apologise for the inconvenience. You may book another available slot on MediSlot.")
             return ("Appointment Cancelled", "Your appointment has been cancelled", lines)
@@ -194,6 +196,18 @@ def _message(role, event_type, detail, summary):
         else:
             lines.append("Please sign in to MediSlot and accept the offer soon. If it is not accepted in time, the seat will be offered to the next patient.")
         return ("A Waitlisted Slot Is Available", "A slot is available for you", lines)
+
+    if event_type == "WaitlistCancelledByDoctor":
+        if str(detail.get("reason") or "").upper() == "BLACKOUT":
+            first = ("The doctor has cancelled the slot shown below and blocked this time (blackout), "
+                     "so it will not become available.")
+        else:
+            first = "The doctor has cancelled the slot shown below, so it will not become available."
+        lines = [first, "You have been removed from its waitlist."]
+        if str(detail.get("previous_status") or "").upper() == "OFFERED":
+            lines.append("The seat that was being held for you has been withdrawn, so the offer can no longer be accepted.")
+        lines.append("We apologise for the inconvenience. You may book another available slot on MediSlot.")
+        return ("Waitlisted Slot Cancelled by the Doctor", "Your waitlisted slot has been cancelled", lines)
 
     if event_type == "WaitlistOfferExpired":
         return ("Waitlist Offer Expired", "Your waitlist offer has expired",

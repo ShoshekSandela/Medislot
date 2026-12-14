@@ -1495,12 +1495,29 @@ def blackout_conflicts():
         return jsonify({"message": exc.message, "conflicts": []}), 502
 
 
+def _slot_closure_note(cancellation):
+    """Extra flash text when a doctor cancel also closed the slot and its waitlist."""
+    if not isinstance(cancellation, dict) or not cancellation.get("slot_cancelled"):
+        return ""
+    note = ""
+    others = int(cancellation.get("cancelled_appointments") or 1) - 1
+    if others > 0:
+        note += f" {others} other appointment(s) in the same slot were also cancelled."
+    cleanup = cancellation.get("waitlist_cleanup") or {}
+    removed = int(cleanup.get("removed_waitlists") or 0) if isinstance(cleanup, dict) else 0
+    if removed:
+        note += f" {removed} waitlisted patient(s) were removed and notified."
+    return note
+
+
 @bp.post("/blackouts/conflicts/<int:appointment_id>/cancel")
 @doctor_required
 def cancel_blackout_conflict(appointment_id):
     """Cancel a conflicting appointment through the existing booking API."""
     try:
-        result = post(f"/appointments/{appointment_id}/cancel", {})
+        # The time is being blacked out, so the whole slot closes and its waitlist
+        # is cancelled (and notified) rather than offered the freed seat.
+        result = post(f"/appointments/{appointment_id}/cancel", {"reason": "BLACKOUT"})
         cancellation = result.get("cancellation", {}) if isinstance(result, dict) else {}
         refund_amount = cancellation.get("refund_amount")
         refund_percentage = cancellation.get("refund_percentage")
@@ -1511,6 +1528,7 @@ def cancel_blackout_conflict(appointment_id):
                 message += f" ({refund_percentage}%)."
             else:
                 message += "."
+        message += _slot_closure_note(cancellation)
         if request.accept_mimetypes.best == "application/json":
             return jsonify({"success": True, "message": message}), 200
         flash(message, "success")
@@ -2618,7 +2636,8 @@ def cancel_appointment(appointment_id):
         refund_percentage = cancellation.get("refund_percentage", "100")
         flash(
             f"Appointment cancelled. Refund recorded: ₹{refund_amount} "
-            f"({refund_percentage}% of the consultation fee).",
+            f"({refund_percentage}% of the consultation fee)."
+            + _slot_closure_note(cancellation),
             "success",
         )
     except APIError as exc:

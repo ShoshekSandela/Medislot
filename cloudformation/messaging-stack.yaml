@@ -155,6 +155,7 @@ Resources:
           - WaitlistJoined
           - WaitlistOfferIssued
           - WaitlistOfferExpired
+          - WaitlistCancelledByDoctor
           - ReminderDue
       State: ENABLED
       Targets:
