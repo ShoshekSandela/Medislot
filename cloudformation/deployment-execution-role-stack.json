@@ -623,6 +623,9 @@
           },
           {
             "Ref": "ExecPolicyIdentity"
+          },
+          {
+            "Ref": "ExecPolicyRetireLegacyAlarmKey"
           }
         ],
         "Tags": [
@@ -817,12 +820,7 @@
               }
             }
           ]
-        },
-        "Roles": [
-          {
-            "Ref": "MediSlotCloudFormationExecutionRole"
-          }
-        ]
+        }
       }
     }
   },
