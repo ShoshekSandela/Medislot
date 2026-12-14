@@ -15,9 +15,9 @@ Parameters:
   AlarmNotificationEmail:
     Type: String
     Description: >-
-      Email address that will receive CloudWatch alarm and AWS Budgets
-      notifications via the AlarmsTopic. Leave blank to skip the subscription
-      (you can add it manually in SNS later).
+      Email address that receives CloudWatch alarm notifications via the
+      AlarmsTopic. The GitHub Actions workflow supplies this from the
+      ALARM_NOTIFICATION_EMAIL repository secret. Leave blank to skip.
     Default: ''
   MonthlyBudgetUsd:
     Type: Number
