@@ -33,6 +33,7 @@ CHECKS=(
   # Temporary migration-only access: CloudFormation must retire the old alarm CMK.
   "kms:DescribeKey|arn:aws:kms:${REGION}:${ACCOUNT}:key/434b60ab-995c-4065-852d-9d944bf7811b"
   "kms:ScheduleKeyDeletion|arn:aws:kms:${REGION}:${ACCOUNT}:key/434b60ab-995c-4065-852d-9d944bf7811b"
+  "kms:DeleteAlias|arn:aws:kms:${REGION}:${ACCOUNT}:key/434b60ab-995c-4065-852d-9d944bf7811b"
   "kms:DeleteAlias|arn:aws:kms:${REGION}:${ACCOUNT}:alias/medislot-dev-alarms"
   "lambda:CreateFunction|arn:aws:lambda:${REGION}:${ACCOUNT}:function:medislot-${ENV_NAME}-appointment"
   "lambda:CreateEventSourceMapping|*"

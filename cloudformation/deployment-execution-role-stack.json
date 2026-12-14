@@ -175,6 +175,27 @@
               "Resource": [
                 "*"
               ]
+            },
+            {
+              "Sid": "RetireOnlyLegacyMediSlotAlarmKey",
+              "Effect": "Allow",
+              "Action": [
+                "kms:DescribeKey",
+                "kms:ScheduleKeyDeletion",
+                "kms:CancelKeyDeletion",
+                "kms:DeleteAlias"
+              ],
+              "Resource": {
+                "Fn::Sub": "arn:aws:kms:${AWS::Region}:${AWS::AccountId}:key/434b60ab-995c-4065-852d-9d944bf7811b"
+              }
+            },
+            {
+              "Sid": "DeleteOnlyLegacyMediSlotAlarmAlias",
+              "Effect": "Allow",
+              "Action": "kms:DeleteAlias",
+              "Resource": {
+                "Fn::Sub": "arn:aws:kms:${AWS::Region}:${AWS::AccountId}:alias/medislot-dev-alarms"
+              }
             }
           ]
         }
@@ -623,9 +644,6 @@
           },
           {
             "Ref": "ExecPolicyIdentity"
-          },
-          {
-            "Ref": "ExecPolicyKmsKeyManagement"
           }
         ],
         "Tags": [
@@ -790,58 +808,6 @@
         "Roles": [
           "MediSlot-GitHubActions-Role"
         ]
-      }
-    },
-    "ExecPolicyKmsKeyManagement": {
-      "Type": "AWS::IAM::ManagedPolicy",
-      "Properties": {
-        "Description": "Execution role: MediSlot customer-managed KMS keys and narrowly scoped legacy alarm-key retirement",
-        "PolicyDocument": {
-          "Version": "2012-10-17",
-          "Statement": [
-            {
-              "Sid": "ManageMediSlotCustomerManagedKmsKeys",
-              "Effect": "Allow",
-              "Action": [
-                "kms:CreateKey",
-                "kms:DescribeKey",
-                "kms:PutKeyPolicy",
-                "kms:GetKeyPolicy",
-                "kms:TagResource",
-                "kms:UntagResource",
-                "kms:ListResourceTags",
-                "kms:CreateAlias",
-                "kms:UpdateAlias",
-                "kms:DeleteAlias",
-                "kms:EnableKeyRotation",
-                "kms:DisableKeyRotation",
-                "kms:CreateGrant",
-                "kms:ListAliases"
-              ],
-              "Resource": "*"
-            },
-            {
-              "Sid": "RetireOnlyLegacyMediSlotAlarmKey",
-              "Effect": "Allow",
-              "Action": [
-                "kms:DescribeKey",
-                "kms:ScheduleKeyDeletion",
-                "kms:CancelKeyDeletion"
-              ],
-              "Resource": {
-                "Fn::Sub": "arn:aws:kms:${AWS::Region}:${AWS::AccountId}:key/434b60ab-995c-4065-852d-9d944bf7811b"
-              }
-            },
-            {
-              "Sid": "DeleteOnlyLegacyMediSlotAlarmAlias",
-              "Effect": "Allow",
-              "Action": "kms:DeleteAlias",
-              "Resource": {
-                "Fn::Sub": "arn:aws:kms:${AWS::Region}:${AWS::AccountId}:alias/medislot-dev-alarms"
-              }
-            }
-          ]
-        }
       }
     }
   },
