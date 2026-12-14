@@ -286,3 +286,31 @@ def test_static_assets_are_cache_busted_by_content_hash(client):
     css = re.search(r'href="(/static/css/app\.css\?v=([0-9a-f]{12}))"', html)
     assert js and css, "asset URLs must carry a ?v=<hash> version"
     assert client.get(js.group(1)).status_code == 200
+
+
+def test_booking_history_shows_reschedules_used_out_of_allowed(client, monkeypatch):
+    import app.blueprints.patient as patient_bp
+    original_get = patient_bp.get
+
+    def fake_get(path, *args, **kwargs):
+        if path == "/patients/appointments":
+            base = {"doctor_id": 9, "doctor_first_name": "Test", "status": "CONFIRMED",
+                    "start_at_ist": "2099-12-01 10:00:00", "end_at_ist": "2099-12-01 11:00:00",
+                    "hospital_name": "Care", "city": "Hyderabad"}
+            return {"appointments": [
+                {**base, "appointment_id": 601, "reschedule_count": 1},
+                {**base, "appointment_id": 602, "reschedule_count": 0},
+            ]}
+        if path == "/appointments/refunds":
+            return {"refunds": []}
+        return original_get(path, *args, **kwargs)
+
+    monkeypatch.setattr(patient_bp, "get", fake_get)
+    client.post("/patient/login", data={
+        "email": "patient@example.com", "password": "StrongPassword123!"
+    })
+    html = client.get("/patient/booking-history").data.decode()
+    assert "<span>Rescheduled</span>&nbsp;1 of 2</span>" in html
+    assert 'title="Rescheduled 1 of 2 allowed times"' in html
+    assert html.count("reschedule-count-pill") == 1, "never-rescheduled bookings show no badge"
+    assert ">1 time<" not in html

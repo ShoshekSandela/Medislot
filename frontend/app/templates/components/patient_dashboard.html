@@ -241,8 +241,8 @@
                   <small class="cancellation-origin">{{ 'Cancelled by doctor' if (booking.cancellation_type|string|upper) == 'DOCTOR' or status == 'CANCELLED_BY_DOCTOR' else 'Cancelled by patient' if (booking.cancellation_type|string|upper) == 'PATIENT' or status == 'CANCELLED_BY_PATIENT' else 'Cancellation source unavailable' }}</small>
                 {% endif %}
                 {% if booking.reschedule_count|default(0)|int > 0 %}
-                  <span class="status-pill muted-pill">Rescheduled</span>
-                  <small class="cancellation-origin">{{ booking.reschedule_count }} time{{ '' if booking.reschedule_count|int == 1 else 's' }}</small>
+                  {% set times_rescheduled = booking.reschedule_count|default(0)|int %}
+                  <span class="status-pill muted-pill reschedule-count-pill" title="Rescheduled {{ times_rescheduled }} of {{ max_reschedules }} allowed times" aria-label="Rescheduled {{ times_rescheduled }} of {{ max_reschedules }} allowed times"><span>Rescheduled</span>&nbsp;{{ times_rescheduled }} of {{ max_reschedules }}</span>
                 {% endif %}
                 {% if status in ['BOOKED', 'CONFIRMED'] and booking_date >= today %}
                   {% set reschedules_used = booking.reschedule_count|default(0)|int %}
