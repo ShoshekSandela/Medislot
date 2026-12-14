@@ -30,6 +30,10 @@ CHECKS=(
   "s3:CreateBucket|arn:aws:s3:::medislot-data-${ENV_NAME}-applicationfilesbucket-example"
   "secretsmanager:CreateSecret|arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:medislot/${ENV_NAME}/frontend-secret-key-example"
   "secretsmanager:CreateSecret|arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:rds!db-example"
+  "kms:CreateKey|*"
+  "kms:TagResource|*"
+  "kms:UntagResource|*"
+  "kms:PutKeyPolicy|*"
   "kms:CreateGrant|*"
   "lambda:CreateFunction|arn:aws:lambda:${REGION}:${ACCOUNT}:function:medislot-${ENV_NAME}-appointment"
   "lambda:CreateEventSourceMapping|*"
@@ -71,8 +75,8 @@ if [[ "$FAILED" -ne 0 ]]; then
   cat >&2 << 'MSG'
 
 ERROR: The CloudFormation execution role is missing permissions the templates need.
-Add the missing action to cloudformation/deployment-execution-role-stack.json (the
-matching Exec* managed policy), then re-run the one-time bootstrap script:
+The KMS key-management managed policy must be attached to the execution role.
+Update cloudformation/deployment-execution-role-stack.json, then re-run the one-time bootstrap script:
   bash scripts/bootstrap-cloudformation-execution-role.sh
 MSG
   exit 1

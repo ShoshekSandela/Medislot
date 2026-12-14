@@ -652,6 +652,9 @@
           },
           {
             "Ref": "ExecPolicyIdentity"
+          },
+          {
+            "Ref": "ExecPolicyKmsKeyManagement"
           }
         ],
         "Tags": [
@@ -816,6 +819,38 @@
         "Roles": [
           "MediSlot-GitHubActions-Role"
         ]
+      }
+    },
+    "ExecPolicyKmsKeyManagement": {
+      "Type": "AWS::IAM::ManagedPolicy",
+      "Properties": {
+        "Description": "CloudFormation execution role: create and manage customer-managed KMS keys and resource tags for MediSlot.",
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "ManageMediSlotCustomerManagedKmsKeys",
+              "Effect": "Allow",
+              "Action": [
+                "kms:CreateKey",
+                "kms:DescribeKey",
+                "kms:PutKeyPolicy",
+                "kms:GetKeyPolicy",
+                "kms:TagResource",
+                "kms:UntagResource",
+                "kms:ListResourceTags",
+                "kms:CreateAlias",
+                "kms:UpdateAlias",
+                "kms:DeleteAlias",
+                "kms:EnableKeyRotation",
+                "kms:DisableKeyRotation",
+                "kms:CreateGrant",
+                "kms:ListAliases"
+              ],
+              "Resource": "*"
+            }
+          ]
+        }
       }
     }
   },
