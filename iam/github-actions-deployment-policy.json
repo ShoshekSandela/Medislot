@@ -262,15 +262,6 @@
       }
     },
     {
-      "Sid": "AllowRDSKMSOperations",
-      "Effect": "Allow",
-      "Action": [
-        "kms:DescribeKey",
-        "kms:CreateGrant"
-      ],
-      "Resource": "*"
-    },
-    {
       "Sid": "AllowRDSSecretsManager",
       "Effect": "Allow",
       "Action": [

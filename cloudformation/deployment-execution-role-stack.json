@@ -44,7 +44,7 @@
     "ExecPolicyDataStores": {
       "Type": "AWS::IAM::ManagedPolicy",
       "Properties": {
-        "Description": "Execution role: DynamoDB, RDS, S3, KMS, Secrets Manager",
+        "Description": "Execution role: DynamoDB, RDS, S3 and Secrets Manager",
         "PolicyDocument": {
           "Version": "2012-10-17",
           "Statement": [
@@ -139,35 +139,6 @@
               ]
             },
             {
-              "Sid": "KmsForEncryptedResources",
-              "Effect": "Allow",
-              "Action": [
-                "kms:DescribeKey",
-                "kms:CreateGrant",
-                "kms:Decrypt",
-                "kms:Encrypt",
-                "kms:GenerateDataKey",
-                "kms:GenerateDataKeyWithoutPlaintext",
-                "kms:ReEncryptFrom",
-                "kms:ReEncryptTo",
-                "kms:ListAliases",
-                "kms:CreateKey",
-                "kms:PutKeyPolicy",
-                "kms:CreateAlias",
-                "kms:UpdateAlias",
-                "kms:EnableKeyRotation",
-                "kms:TagResource",
-                "kms:ListResourceTags",
-                "kms:GetKeyPolicy",
-                "kms:DeleteAlias",
-                "kms:DisableKeyRotation",
-                "kms:UntagResource"
-              ],
-              "Resource": [
-                "*"
-              ]
-            },
-            {
               "Sid": "SecretsManagerMediSlotAndRdsManaged",
               "Effect": "Allow",
               "Action": [
@@ -203,6 +174,20 @@
               ],
               "Resource": [
                 "*"
+              ]
+            },
+            {
+              "Sid": "RetireExistingMediSlotAlarmKey",
+              "Effect": "Allow",
+              "Action": [
+                "kms:DescribeKey",
+                "kms:ScheduleKeyDeletion",
+                "kms:CancelKeyDeletion",
+                "kms:DeleteAlias"
+              ],
+              "Resource": [
+                "arn:aws:kms:ap-southeast-2:781367205551:key/434b60ab-995c-4065-852d-9d944bf7811b",
+                "arn:aws:kms:ap-southeast-2:781367205551:alias/medislot-dev-alarms"
               ]
             }
           ]
@@ -652,9 +637,6 @@
           },
           {
             "Ref": "ExecPolicyIdentity"
-          },
-          {
-            "Ref": "ExecPolicyKmsKeyManagement"
           }
         ],
         "Tags": [
@@ -819,38 +801,6 @@
         "Roles": [
           "MediSlot-GitHubActions-Role"
         ]
-      }
-    },
-    "ExecPolicyKmsKeyManagement": {
-      "Type": "AWS::IAM::ManagedPolicy",
-      "Properties": {
-        "Description": "CloudFormation execution role: create and manage customer-managed KMS keys and resource tags for MediSlot.",
-        "PolicyDocument": {
-          "Version": "2012-10-17",
-          "Statement": [
-            {
-              "Sid": "ManageMediSlotCustomerManagedKmsKeys",
-              "Effect": "Allow",
-              "Action": [
-                "kms:CreateKey",
-                "kms:DescribeKey",
-                "kms:PutKeyPolicy",
-                "kms:GetKeyPolicy",
-                "kms:TagResource",
-                "kms:UntagResource",
-                "kms:ListResourceTags",
-                "kms:CreateAlias",
-                "kms:UpdateAlias",
-                "kms:DeleteAlias",
-                "kms:EnableKeyRotation",
-                "kms:DisableKeyRotation",
-                "kms:CreateGrant",
-                "kms:ListAliases"
-              ],
-              "Resource": "*"
-            }
-          ]
-        }
       }
     }
   },

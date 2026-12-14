@@ -34,56 +34,13 @@ Resources:
         - Key: Project
           Value: MediSlot
 
-  # Customer-managed KMS key for the alarms topic.
-  # The AWS-managed alias/aws/sns key cannot be edited to grant CloudWatch
-  # Alarms the permissions required to publish encrypted alarm notifications.
-  AlarmTopicKey:
-    Type: AWS::KMS::Key
-    Properties:
-      Description: !Sub MediSlot ${Environment} CloudWatch alarm SNS encryption key
-      EnableKeyRotation: true
-      KeyPolicy:
-        Version: '2012-10-17'
-        Statement:
-          - Sid: EnableAccountAdministration
-            Effect: Allow
-            Principal:
-              AWS: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:root
-            Action: 'kms:*'
-            Resource: '*'
-          - Sid: AllowSNSForEncryptedTopic
-            Effect: Allow
-            Principal:
-              Service: sns.amazonaws.com
-            Action:
-              - kms:Decrypt
-              - kms:GenerateDataKey*
-              - kms:DescribeKey
-            Resource: '*'
-          - Sid: AllowCloudWatchAlarmsToPublish
-            Effect: Allow
-            Principal:
-              Service: cloudwatch.amazonaws.com
-            Action:
-              - kms:Decrypt
-              - kms:GenerateDataKey*
-              - kms:DescribeKey
-            Resource: '*'
-      Tags:
-        - Key: Project
-          Value: MediSlot
-
-  AlarmTopicKeyAlias:
-    Type: AWS::KMS::Alias
-    Properties:
-      AliasName: !Sub alias/medislot-${Environment}-alarms
-      TargetKeyId: !Ref AlarmTopicKey
-
+  # Keep this topic without SNS SSE-KMS. CloudWatch Alarms cannot publish to
+  # an SNS topic encrypted with the AWS-managed alias/aws/sns key, and this
+  # project intentionally does not create customer-managed KMS keys.
   AlarmsTopic:
     Type: AWS::SNS::Topic
     Properties:
       TopicName: !Sub medislot-${Environment}-alarms
-      KmsMasterKeyId: !GetAtt AlarmTopicKey.Arn
       Tags:
         - Key: Project
           Value: MediSlot

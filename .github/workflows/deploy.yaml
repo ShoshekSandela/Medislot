@@ -116,6 +116,32 @@ jobs:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
+      # Stage 1: update the existing alarms topic in place to remove its KMS
+      # encryption while keeping the old key resource temporarily. This avoids
+      # scheduling key deletion before the SNS topic has stopped using it.
+      - name: Disable alarm-topic KMS before retiring legacy key
+        shell: bash
+        run: |
+          set -euo pipefail
+          if aws cloudformation describe-stack-resource \
+              --stack-name "$MESSAGING_STACK_NAME" \
+              --logical-resource-id AlarmTopicKey \
+              --region "$AWS_REGION" >/dev/null 2>&1; then
+            echo "Legacy AlarmTopicKey found; disabling SNS topic encryption first."
+            aws cloudformation validate-template \
+              --template-body file://cloudformation/migrations/messaging-stack-disable-alarm-kms.yaml \
+              --region "$AWS_REGION"
+            bash scripts/deploy-cloudformation-stack.sh \
+              --template-file cloudformation/migrations/messaging-stack-disable-alarm-kms.yaml \
+              --stack-name "$MESSAGING_STACK_NAME" \
+              --region "$AWS_REGION" \
+              --parameter-overrides Environment=dev \
+              --role-arn "$CFN_EXECUTION_ROLE_ARN" \
+              --no-fail-on-empty-changeset
+          else
+            echo "No legacy AlarmTopicKey in this stack; skipping migration stage."
+          fi
+
       - name: Validate Messaging Stack
         run: |
           aws cloudformation validate-template \

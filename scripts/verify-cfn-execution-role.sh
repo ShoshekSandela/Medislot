@@ -30,11 +30,10 @@ CHECKS=(
   "s3:CreateBucket|arn:aws:s3:::medislot-data-${ENV_NAME}-applicationfilesbucket-example"
   "secretsmanager:CreateSecret|arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:medislot/${ENV_NAME}/frontend-secret-key-example"
   "secretsmanager:CreateSecret|arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:rds!db-example"
-  "kms:CreateKey|*"
-  "kms:TagResource|*"
-  "kms:UntagResource|*"
-  "kms:PutKeyPolicy|*"
-  "kms:CreateGrant|*"
+  # Temporary migration-only access: CloudFormation must retire the old alarm CMK.
+  "kms:DescribeKey|arn:aws:kms:${REGION}:${ACCOUNT}:key/434b60ab-995c-4065-852d-9d944bf7811b"
+  "kms:ScheduleKeyDeletion|arn:aws:kms:${REGION}:${ACCOUNT}:key/434b60ab-995c-4065-852d-9d944bf7811b"
+  "kms:DeleteAlias|arn:aws:kms:${REGION}:${ACCOUNT}:alias/medislot-dev-alarms"
   "lambda:CreateFunction|arn:aws:lambda:${REGION}:${ACCOUNT}:function:medislot-${ENV_NAME}-appointment"
   "lambda:CreateEventSourceMapping|*"
   "apigateway:POST|arn:aws:apigateway:${REGION}::/restapis"
@@ -75,7 +74,7 @@ if [[ "$FAILED" -ne 0 ]]; then
   cat >&2 << 'MSG'
 
 ERROR: The CloudFormation execution role is missing permissions the templates need.
-The KMS key-management managed policy must be attached to the execution role.
+The execution role must have the temporary permissions to retire the existing alarm KMS key.
 Update cloudformation/deployment-execution-role-stack.json, then re-run the one-time bootstrap script:
   bash scripts/bootstrap-cloudformation-execution-role.sh
 MSG
