@@ -229,8 +229,8 @@
               {% elif slot.waitlisted_by_me %}
               <p class="muted">You are on the waitlist for this slot. We will email you if a seat becomes available.</p>
               <a class="btn secondary" href="{{ url_for('patient.waitlists') }}#waitlists">View my waitlist</a>
-              {% elif slot_status in ['FULL', 'FULL_BOOKED', 'FULLY_BOOKED', 'BOOKED'] and slot.slotId and slot.slotTime %}
-              <p class="muted">This slot is full. Join the waitlist to receive a 15-minute exclusive offer if a seat opens.</p>
+              {% elif (slot.force_waitlist or slot_status in ['FULL', 'FULL_BOOKED', 'FULLY_BOOKED', 'BOOKED', 'SLOT_FULL', 'SOLD_OUT', 'FULL_CAPACITY']) and slot.slotId and slot.slotTime %}
+              <p class="muted">{% if slot.force_waitlist %}The last seat was taken before your booking completed. Join the waitlist to receive a 15-minute exclusive offer if a seat opens.{% else %}This slot is full. Join the waitlist to receive a 15-minute exclusive offer if a seat opens.{% endif %}</p>
               <form method="post" action="{{ url_for('patient.join_waitlist') }}" class="patient-book-slot-form">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <input type="hidden" name="doctor_id" value="{{ selected_doctor.doctor_id }}">

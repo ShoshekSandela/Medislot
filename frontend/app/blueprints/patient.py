@@ -343,9 +343,22 @@ def doctor_detail(doctor_id):
             slot["capacity"] = max(1, capacity)
 
             status = str(slot.get("status") or "UNAVAILABLE").upper()
+            # Normalize all known full-capacity responses to one status. The
+            # public slots API may use BOOKED while older responses use FULL.
+            full_statuses = {
+                "FULL", "FULL_BOOKED", "FULLY_BOOKED", "BOOKED",
+                "SLOT_FULL", "SOLD_OUT", "FULL_CAPACITY",
+            }
+            if status in full_statuses or slot["freeSeats"] <= 0:
+                status = "BOOKED"
             slot["status"] = status
             bookable_statuses = {"AVAILABLE", "OPEN", "PARTIALLY_BOOKED"}
             has_booking_identity = bool(slot.get("slotId") and slot.get("slotTime"))
+            forced_waitlist_slot = (request.args.get("waitlist_slot") or "").strip()
+            slot["force_waitlist"] = bool(
+                forced_waitlist_slot
+                and str(slot.get("slotId") or "") == forced_waitlist_slot
+            )
             # Respect an explicit backend decision. Only infer canBook for
             # older API responses where the field is absent.
             if "canBook" not in slot:
@@ -360,6 +373,8 @@ def doctor_detail(doctor_id):
             slot["idempotency_key"] = str(uuid.uuid4())
             slot["booked_by_me"] = str(slot.get("slotId") or "") in my_booked_slots
             slot["waitlisted_by_me"] = str(slot.get("slotId") or "") in my_waitlisted_slots
+            if slot["booked_by_me"] or slot["waitlisted_by_me"]:
+                slot["force_waitlist"] = False
             display_slots.append(slot)
         try:
             directory = get("/doctors", params={"page": 1, "page_size": 100})
@@ -408,6 +423,25 @@ def book_slot():
             "success",
         )
     except APIError as exc:
+        message = (exc.message or "").lower()
+        slot_is_full = (
+            exc.status in {409, 410}
+            or any(term in message for term in (
+                "slot is full", "slot full", "no seats available",
+                "capacity reached", "fully booked", "appointment slot is full",
+            ))
+        )
+        if slot_is_full and slot_id:
+            flash(
+                "This slot was just taken by another patient. You can join the waitlist below.",
+                "warning",
+            )
+            return redirect(url_for(
+                "patient.doctor_detail",
+                doctor_id=doctor_id,
+                date=selected_date,
+                waitlist_slot=slot_id,
+            ))
         flash(exc.message, "error")
 
     return redirect(url_for("patient.doctor_detail", doctor_id=doctor_id, date=selected_date))
