@@ -342,3 +342,50 @@ def test_doctor_cancel_messages_are_unchanged_when_no_slot_was_closed(client, mo
     page = client.post("/doctor/appointments/7/cancel", follow_redirects=True).get_data(as_text=True)
     assert "Appointment cancelled. Refund recorded: ₹500.00 (100% of the consultation fee)." in page
     assert "waitlisted patient" not in page
+
+
+
+def test_booking_conflict_that_is_not_capacity_does_not_offer_waitlist(client, monkeypatch):
+    from app.api_client import APIError
+
+    client.post("/patient/login", data={
+        "email": "patient@example.com", "password": "StrongPassword123!"
+    })
+
+    def conflict(*args, **kwargs):
+        raise APIError("Patient already has an overlapping appointment", status=409)
+
+    monkeypatch.setattr("app.blueprints.patient.post", conflict)
+    response = client.post("/patient/book", data={
+        "doctor_id": "9",
+        "slot_id": "9#1#1#2026-11-25T10:00:00+05:30",
+        "slot_time": "2026-11-25T10:00:00+05:30",
+        "date": "2026-11-25",
+        "idempotency_key": "test-conflict-key",
+    })
+
+    assert response.status_code == 302
+    assert "waitlist_slot" not in response.headers["Location"]
+
+
+def test_full_slot_conflict_redirects_without_stale_global_warning(client, monkeypatch):
+    from app.api_client import APIError
+
+    client.post("/patient/login", data={
+        "email": "patient@example.com", "password": "StrongPassword123!"
+    })
+
+    def full_slot(*args, **kwargs):
+        raise APIError("This appointment slot is full", status=409)
+
+    monkeypatch.setattr("app.blueprints.patient.post", full_slot)
+    response = client.post("/patient/book", data={
+        "doctor_id": "9",
+        "slot_id": "9#1#1#2026-11-25T10:00:00+05:30",
+        "slot_time": "2026-11-25T10:00:00+05:30",
+        "date": "2026-11-25",
+        "idempotency_key": "test-full-slot-key",
+    })
+
+    assert response.status_code == 302
+    assert "waitlist_slot=" in response.headers["Location"]

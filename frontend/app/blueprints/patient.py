@@ -424,18 +424,28 @@ def book_slot():
         )
     except APIError as exc:
         message = (exc.message or "").lower()
-        slot_is_full = (
-            exc.status in {409, 410}
-            or any(term in message for term in (
-                "slot is full", "slot full", "no seats available",
-                "capacity reached", "fully booked", "appointment slot is full",
-            ))
+        # HTTP 409/410 can represent several conflicts (overlap, idempotency,
+        # invalid state, expired resource, etc.). Only classify this as a
+        # waitlist-eligible full slot when the API message explicitly identifies
+        # exhausted slot capacity.
+        full_slot_indicators = (
+            "slot is full",
+            "slot full",
+            "no seats available",
+            "no available seats",
+            "capacity reached",
+            "capacity is full",
+            "fully booked",
+            "appointment slot is full",
+            "all seats are booked",
         )
+        slot_is_full = any(term in message for term in full_slot_indicators)
         if slot_is_full and slot_id:
-            flash(
-                "This slot was just taken by another patient. You can join the waitlist below.",
-                "warning",
-            )
+            # Do not flash a global warning here. The doctor page fetches fresh
+            # availability; its per-slot UI will show Join waitlist only if the
+            # slot is still full. If another process has freed the seat already,
+            # the refreshed page will correctly show Book this slot without a
+            # stale "just taken" toast.
             return redirect(url_for(
                 "patient.doctor_detail",
                 doctor_id=doctor_id,
