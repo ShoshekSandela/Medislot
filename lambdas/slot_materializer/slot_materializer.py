@@ -201,6 +201,147 @@ def is_blackout(
     return blackout_found
 
 
+def deactivate_unbooked_slots_before_refresh(
+    slots_table, doctor_id, target_date, protected_intervals=None
+):
+    """Close old unbooked slots before publishing a changed duration grid.
+
+    The conditional update makes a slot immediately unbookable while the new
+    grid is generated. If a booking wins the race first, the condition fails
+    and the booked slot is preserved for the protected-interval check.
+    """
+    day_start = datetime.combine(target_date, time.min, tzinfo=IST)
+    day_end = datetime.combine(target_date + timedelta(days=1), time.min, tzinfo=IST)
+    key_condition = (
+        Key("doctorId").eq(str(doctor_id))
+        & Key("slotTime").between(
+            day_start.isoformat(timespec="seconds"),
+            (day_end - timedelta(seconds=1)).isoformat(timespec="seconds"),
+        )
+    )
+    page = slots_table.query(KeyConditionExpression=key_condition)
+    items = list(page.get("Items", []))
+    while page.get("LastEvaluatedKey"):
+        page = slots_table.query(
+            KeyConditionExpression=key_condition,
+            ExclusiveStartKey=page["LastEvaluatedKey"],
+        )
+        items.extend(page.get("Items", []))
+
+    protected_intervals = protected_intervals or []
+    for item in items:
+        try:
+            item_start = datetime.fromisoformat(str(item["slotTime"]))
+            item_end = datetime.fromisoformat(str(item["endTime"]))
+            item_start = item_start.replace(tzinfo=IST) if item_start.tzinfo is None else item_start.astimezone(IST)
+            item_end = item_end.replace(tzinfo=IST) if item_end.tzinfo is None else item_end.astimezone(IST)
+            if any(
+                item_start < protected_end and item_end > protected_start
+                for protected_start, protected_end, _source in protected_intervals
+            ):
+                logger.info(
+                    "Refresh did not deactivate slot because its interval is protected slot_id=%s",
+                    item.get("slotId"),
+                )
+                continue
+            slots_table.update_item(
+                Key={"doctorId": str(item["doctorId"]), "slotTime": str(item["slotTime"])},
+                UpdateExpression="SET #status = :inactive",
+                ConditionExpression=(
+                    "(attribute_not_exists(bookedCount) OR bookedCount = :zero) "
+                    "AND (attribute_not_exists(heldCount) OR heldCount = :zero) "
+                    "AND #status <> :doctor_cancelled "
+                    "AND #status <> :legacy_cancelled "
+                    "AND #status <> :cancelling"
+                ),
+                ExpressionAttributeNames={"#status": "status"},
+                ExpressionAttributeValues={
+                    ":inactive": "INACTIVE",
+                    ":zero": 0,
+                    ":doctor_cancelled": "SLOT_CANCELLED_BY_DOCTOR",
+                    ":legacy_cancelled": "CANCELLED",
+                    ":cancelling": "CANCELLING",
+                },
+            )
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                logger.info(
+                    "Refresh kept slot active/protected because it has a booking, hold, or terminal status slot_id=%s",
+                    item.get("slotId"),
+                )
+                continue
+            raise
+
+
+def get_protected_intervals(connection, slots_table, doctor_id, target_date):
+    """Return intervals that must survive a consultation-duration refresh.
+
+    Confirmed RDS appointments are authoritative. DynamoDB booked/held counts
+    are also checked so active seat holds are not overlapped during generation.
+    All returned datetimes are IST-aware.
+    """
+    day_start = datetime.combine(target_date, time.min, tzinfo=IST)
+    day_end = datetime.combine(target_date + timedelta(days=1), time.min, tzinfo=IST)
+    protected = []
+
+    appointment_sql = """
+        SELECT start_at_ist, end_at_ist
+        FROM appointments
+        WHERE doctor_id = %s
+          AND status = 'CONFIRMED'
+          AND start_at_ist < %s
+          AND end_at_ist > %s
+    """
+    with connection.cursor() as cursor:
+        cursor.execute(
+            appointment_sql,
+            (int(doctor_id), day_end.replace(tzinfo=None), day_start.replace(tzinfo=None)),
+        )
+        for row in cursor.fetchall():
+            start_value = row['start_at_ist']
+            end_value = row['end_at_ist']
+            start_value = start_value.replace(tzinfo=IST) if start_value.tzinfo is None else start_value.astimezone(IST)
+            end_value = end_value.replace(tzinfo=IST) if end_value.tzinfo is None else end_value.astimezone(IST)
+            protected.append((start_value, end_value, 'appointment'))
+
+    key_condition = (
+        Key('doctorId').eq(str(doctor_id))
+        & Key('slotTime').between(
+            day_start.isoformat(timespec='seconds'),
+            (day_end - timedelta(seconds=1)).isoformat(timespec='seconds'),
+        )
+    )
+    page = slots_table.query(KeyConditionExpression=key_condition)
+    items = list(page.get('Items', []))
+    while page.get('LastEvaluatedKey'):
+        page = slots_table.query(
+            KeyConditionExpression=key_condition,
+            ExclusiveStartKey=page['LastEvaluatedKey'],
+        )
+        items.extend(page.get('Items', []))
+
+    for item in items:
+        booked = int(item.get('bookedCount', 0) or 0)
+        held = int(item.get('heldCount', 0) or 0)
+        if booked <= 0 and held <= 0:
+            continue
+        try:
+            start_value = datetime.fromisoformat(str(item['slotTime']))
+            end_value = datetime.fromisoformat(str(item['endTime']))
+            start_value = start_value.replace(tzinfo=IST) if start_value.tzinfo is None else start_value.astimezone(IST)
+            end_value = end_value.replace(tzinfo=IST) if end_value.tzinfo is None else end_value.astimezone(IST)
+        except (KeyError, TypeError, ValueError):
+            logger.exception('Unable to parse protected DynamoDB slot interval doctor_id=%s item=%s', doctor_id, item)
+            raise
+        protected.append((start_value, end_value, 'dynamodb_booking_or_hold'))
+
+    # Deduplicate the same appointment represented in both RDS and DynamoDB.
+    unique = {}
+    for start_value, end_value, source in protected:
+        unique[(start_value, end_value)] = (start_value, end_value, source)
+    return list(unique.values())
+
+
 def create_slot(
     slots_table,
     availability,
@@ -317,8 +458,8 @@ def create_slot(
                 ),
                 ConditionExpression=(
                     "slotId = :slot_id AND "
-                    + "(attribute_not_exists(bookedCount) OR bookedCount <= :capacity) "
-                    "AND (attribute_not_exists(heldCount) OR heldCount <= :capacity) "
+                    + "(attribute_not_exists(bookedCount) OR bookedCount = :zero) "
+                    "AND (attribute_not_exists(heldCount) OR heldCount = :zero) "
                     + " AND #status <> :doctor_cancelled "
                     "AND #status <> :legacy_cancelled "
                     "AND #status <> :cancelling"
@@ -341,6 +482,7 @@ def create_slot(
                     ":consultation_type_id": int(availability["consultation_type_id"]),
                     ":fee": str(availability.get("consultation_fee", "0.00")),
                     ":capacity": effective_capacity,
+                    ":zero": 0,
                     ":end_time": end_ist.isoformat(timespec="seconds"),
                     ":timezone": "Asia/Kolkata",
                     ":slot_id": slot_id,
@@ -404,12 +546,41 @@ def materialize_day(connection, slots_table, target_date, doctor_id=None, reques
     }
     generated_slot_ids = set()
     generated_slot_keys = set()
-    # The Slots table key is doctorId + slotTime, so a doctor cannot have
-    # two appointments that overlap in time even if consultation types differ.
-    # Reserve the consultation plus configured buffer as one occupied interval.
-    occupied_intervals = []
+    # Keep already-booked appointments and active seat holds unchanged when
+    # consultation duration changes (for example, 15 minutes -> 20 minutes).
+    protected_intervals_by_doctor = {}
+    protected_doctors = sorted({int(row["doctor_id"]) for row in availability_records})
+    if doctor_id is not None and int(doctor_id) not in protected_doctors:
+        protected_doctors.append(int(doctor_id))
+    for protected_doctor_id in protected_doctors:
+        protected_intervals_by_doctor[protected_doctor_id] = get_protected_intervals(
+            connection, slots_table, protected_doctor_id, target_date
+        )
+
+    # Close old unbooked slots first so patients cannot book the old 15-minute
+    # grid while the replacement 20-minute grid is being generated. Existing
+    # appointments/holds are excluded from this pre-deactivation step.
+    if doctor_id is not None:
+        deactivate_unbooked_slots_before_refresh(
+            slots_table,
+            int(doctor_id),
+            target_date,
+            protected_intervals_by_doctor.get(int(doctor_id), []),
+        )
+
+    # Intervals are tracked per doctor: one doctor's bookings must not block
+    # another doctor's generated availability.
+    occupied_intervals_by_doctor = {
+        protected_doctor_id: [
+            (start_value, end_value)
+            for start_value, end_value, _source in intervals
+        ]
+        for protected_doctor_id, intervals in protected_intervals_by_doctor.items()
+    }
 
     for availability_index, availability in enumerate(availability_records, start=1):
+        current_doctor_id = int(availability["doctor_id"])
+        occupied_intervals = occupied_intervals_by_doctor.setdefault(current_doctor_id, [])
         logger.info(
             "STEP 3C: Processing availability %s/%s availability_id=%s doctor_id=%s hospital_id=%s consultation_type_id=%s",
             availability_index, len(availability_records),
@@ -571,6 +742,23 @@ def materialize_day(connection, slots_table, target_date, doctor_id=None, reques
             if existing_key in generated_slot_keys:
                 continue
             try:
+                existing_start = datetime.fromisoformat(str(existing["slotTime"]))
+                existing_end = datetime.fromisoformat(str(existing["endTime"]))
+                existing_start = existing_start.replace(tzinfo=IST) if existing_start.tzinfo is None else existing_start.astimezone(IST)
+                existing_end = existing_end.replace(tzinfo=IST) if existing_end.tzinfo is None else existing_end.astimezone(IST)
+                if any(
+                    existing_start < protected_end and existing_end > protected_start
+                    for protected_start, protected_end, _source in protected_intervals_by_doctor.get(int(doctor_id), [])
+                ):
+                    logger.info(
+                        "Obsolete slot retained because its interval is protected slot_id=%s",
+                        existing.get("slotId"),
+                    )
+                    continue
+            except (KeyError, TypeError, ValueError):
+                logger.exception("Unable to inspect existing slot before deactivation item=%s", existing)
+                raise
+            try:
                 slots_table.update_item(
                     Key={
                         "doctorId": str(existing["doctorId"]),
@@ -579,6 +767,7 @@ def materialize_day(connection, slots_table, target_date, doctor_id=None, reques
                     UpdateExpression="SET #status = :inactive, #is_blackout = :false",
                     ConditionExpression=(
                         "(attribute_not_exists(bookedCount) OR bookedCount = :zero) "
+                        "AND (attribute_not_exists(heldCount) OR heldCount = :zero) "
                         "AND #status <> :doctor_cancelled "
                         "AND #status <> :legacy_cancelled "
                         "AND #status <> :cancelling"
