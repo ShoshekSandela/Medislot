@@ -166,7 +166,7 @@ Resources:
     Type: AWS::Events::Rule
     Properties:
       Name: !Sub medislot-${Environment}-seat-freed
-      Description: A seat was freed by a cancellation; the waitlist offers it
+      Description: A seat was freed by cancellation or reschedule; the waitlist offers it
       EventPattern:
         source:
           - medislot.appointments

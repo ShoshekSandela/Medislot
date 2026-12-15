@@ -430,3 +430,18 @@ def test_overlap_created_after_validation_does_not_block_commit(world):
     world["db"].rows[2] = _other_doctor_appointment(TARGET_AT + timedelta(minutes=10))
     assert rs.commit_appointment(record)["committed"] is True
     assert world["db"].rows[1]["slot_id"] == record["target_slot_id"]
+
+
+
+def test_publish_rescheduled_retries_when_slot_seat_freed_event_cannot_be_published(world, monkeypatch):
+    record = rs.validate({"patient_id": 7, "appointment_id": 1, "target_slot_time": iso(TARGET_START)})
+    published = []
+
+    def publish(name, detail):
+        published.append(name)
+        return name != "SlotSeatFreed"
+
+    monkeypatch.setattr(appt, "publish_event", publish)
+    with pytest.raises(RuntimeError, match="SlotSeatFreed"):
+        rs.publish_rescheduled(record)
+    assert published == ["AppointmentRescheduled", "SlotSeatFreed"]

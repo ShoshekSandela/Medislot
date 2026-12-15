@@ -953,6 +953,10 @@ Resources:
   WaitlistEventSourceMapping:
     Type: AWS::Lambda::EventSourceMapping
     Properties:
+      # Keep the seat-freed consumer active after every deployment.
+      # If this mapping is disabled out-of-band, SlotSeatFreed messages pile up
+      # and patients remain WAITING instead of receiving their 15-minute offer.
+      Enabled: true
       EventSourceArn: !Ref WaitlistQueueArn
       FunctionName: !Ref HoldOffersLambda
       BatchSize: 10

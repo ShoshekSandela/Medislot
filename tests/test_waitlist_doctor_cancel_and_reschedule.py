@@ -431,3 +431,5 @@ def test_notification_rule_and_permissions_are_wired():
         block = block[:block.index("Tags:")]
         assert "WAITLIST_TABLE_NAME: !Ref WaitlistTableName" in block
         assert "HOLD_OFFERS_TABLE_NAME: !Ref HoldOffersTableName" in block
+
+

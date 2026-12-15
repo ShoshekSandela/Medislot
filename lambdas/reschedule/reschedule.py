@@ -201,7 +201,7 @@ def commit_appointment(record):
 
 def publish_rescheduled(record):
     appt.emit_metric("ReschedulesSucceeded", 1)
-    appt.publish_event("AppointmentRescheduled", {
+    rescheduled_published = appt.publish_event("AppointmentRescheduled", {
         "appointment_id": record["appointment_id"],
         "patient_id": record["patient_id"],
         "doctor_id": record["doctor_id"],
@@ -211,6 +211,8 @@ def publish_rescheduled(record):
         "end_at_ist": record["target_end"],
         "reschedule_count": record["reschedule_count"] + 1,
     })
+    if rescheduled_published is False:
+        raise RuntimeError("Could not publish AppointmentRescheduled event; retry the saga task")
     # The original seat was released earlier in the saga; offer it to the
     # waitlist exactly as a cancellation does (15-minute hold, then the next
     # patient). The token is unique per reschedule hop, so a retried step never
@@ -223,7 +225,11 @@ def publish_rescheduled(record):
         "freed_seats": 1,
         "hold_token": f"rescheduled:{record['appointment_id']}:{record['reschedule_count']}",
     })
-    return {"published": True, "seat_freed_published": seat_freed is not False}
+    if seat_freed is False:
+        # Do not silently finish the saga with a released but unoffered seat.
+        # The unique hold_token makes redelivery/retry safe.
+        raise RuntimeError("Could not publish SlotSeatFreed event; retry the saga task")
+    return {"published": True, "seat_freed_published": True}
 
 
 def compensate_target(record):
