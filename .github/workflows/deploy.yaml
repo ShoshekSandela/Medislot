@@ -602,7 +602,6 @@ jobs:
               AlarmTopicArn="${{ needs.deploy-messaging.outputs.alarms_topic_arn }}" \
               WaitlistTableName=medislot-dev-waitlist \
               HoldOffersTableName=medislot-dev-hold-offers \
-              DispatchLogTableName=medislot-dev-dispatch-log \
               NotificationLogTableName=medislot-dev-notification-log \
             --capabilities CAPABILITY_NAMED_IAM \
             --role-arn "$CFN_EXECUTION_ROLE_ARN" \

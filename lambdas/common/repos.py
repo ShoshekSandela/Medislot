@@ -245,18 +245,24 @@ class DynamoDispatchLog:
     Readable columns: eventType, appointmentId, patientId, doctorId, slotId,
     slotTime, claimedAt, expiresAt, status. ttl (epoch seconds) drives DynamoDB TTL.
 
-    legacy_table is the previous dispatch log (key dispatchId). While it still
-    holds unexpired rows, an email already sent under the old key format is not
-    sent again, so switching tables cannot cause a duplicate email.
+    legacy_table is the previous log, checked read-only while switching tables
+    so an email it already recorded is not sent again. legacy_key says how its
+    rows are keyed: "dispatchId" (the original single-key layout) or
+    "recipient" (this same layout, under another table name). A legacy table
+    that has been deleted, or is no longer readable, is simply skipped: the
+    check only matters for the minutes in which retries can still arrive.
     """
 
     STALE_AFTER_SECONDS = 300
     DETAIL_COLUMNS = ("eventType", "appointmentId", "patientId", "doctorId", "slotId", "slotTime",
                       "alarmName", "alarmState")
 
-    def __init__(self, table, legacy_table=None):
+    LEGACY_UNAVAILABLE = {"ResourceNotFoundException", "AccessDeniedException"}
+
+    def __init__(self, table, legacy_table=None, legacy_key="dispatchId"):
         self.table = table
         self.legacy_table = legacy_table
+        self.legacy_key = legacy_key
 
     @staticmethod
     def _key(entry):
@@ -264,21 +270,29 @@ class DynamoDispatchLog:
         return {"recipient": recipient, "dispatchSortKey": sort_key}
 
     def _sent_under_legacy_key(self, entry, now_epoch):
-        legacy_id = entry.get("legacyId") if isinstance(entry, dict) else None
-        if self.legacy_table is None or not legacy_id:
+        if self.legacy_table is None or not isinstance(entry, dict):
             return False
+        if self.legacy_key == "recipient":
+            key = self._key(entry)
+        else:
+            if not entry.get("legacyId"):
+                return False
+            key = {"dispatchId": entry["legacyId"]}
         try:
-            row = self.legacy_table.get_item(Key={"dispatchId": legacy_id}, ConsistentRead=True).get("Item")
+            row = self.legacy_table.get_item(Key=key, ConsistentRead=True).get("Item")
         except ClientError as error:
-            if error.response.get("Error", {}).get("Code") == "ResourceNotFoundException":
-                return False  # the old table has been removed: nothing left to check
+            if error.response.get("Error", {}).get("Code") in self.LEGACY_UNAVAILABLE:
+                return False  # removed or no longer granted: nothing left to check
             raise
         if not row:
             return False
         if row.get("status") == "SENT":
             return True
-        # An old-format claim still in progress elsewhere: only a stale one may be taken over.
-        return int(row.get("claimedAt") or 0) > now_epoch - self.STALE_AFTER_SECONDS
+        # A claim still in progress elsewhere: only a stale one may be taken over.
+        claimed = row.get("claimedAt")
+        if isinstance(claimed, str):
+            return claimed > ist_iso(now_epoch - self.STALE_AFTER_SECONDS)
+        return int(claimed or 0) > now_epoch - self.STALE_AFTER_SECONDS
 
     def claim(self, entry, now_epoch, ttl_epoch):
         if self._sent_under_legacy_key(entry, now_epoch):

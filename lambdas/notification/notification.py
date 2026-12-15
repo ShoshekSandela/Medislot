@@ -24,8 +24,10 @@ logger.setLevel(logging.INFO)
 
 REGION = appt.REGION
 DISPATCH_TABLE_NAME = os.environ.get("DISPATCH_LOG_TABLE_NAME", "medislot-dev-notification-log")
-# The previous dispatch log (key dispatchId). Read only, until its rows expire.
+# A previous log checked read-only while switching tables (empty: none).
 LEGACY_DISPATCH_TABLE_NAME = os.environ.get("LEGACY_DISPATCH_LOG_TABLE_NAME", "")
+# How that table is keyed: "dispatchId" (original layout) or "recipient" (current layout).
+LEGACY_DISPATCH_KEY = os.environ.get("LEGACY_DISPATCH_LOG_KEY", "dispatchId")
 PATIENT_TOPIC_ARN = os.environ.get("PATIENT_TOPIC_ARN", "")
 DOCTOR_TOPIC_ARN = os.environ.get("DOCTOR_TOPIC_ARN", "")
 DISPATCH_TTL_SECONDS = 7 * 24 * 60 * 60
@@ -274,7 +276,8 @@ def get_log():
     if _log is None:
         dynamodb = boto3.resource("dynamodb", region_name=REGION)
         legacy = dynamodb.Table(LEGACY_DISPATCH_TABLE_NAME) if LEGACY_DISPATCH_TABLE_NAME else None
-        _log = repos.DynamoDispatchLog(dynamodb.Table(DISPATCH_TABLE_NAME), legacy_table=legacy)
+        _log = repos.DynamoDispatchLog(dynamodb.Table(DISPATCH_TABLE_NAME), legacy_table=legacy,
+                                       legacy_key=LEGACY_DISPATCH_KEY)
     return _log
 
 

@@ -290,28 +290,59 @@ def test_patient_cancel_event_carries_recipients_and_time(monkeypatch):
 # Infrastructure wiring
 # ---------------------------------------------------------------------------
 
-def test_new_table_permissions_and_settings_are_wired():
+def test_old_dispatch_log_is_removed_and_notification_log_is_live():
     import re
     data = (ROOT / "cloudformation/data-stack.yaml").read_text()
+    assert "medislot-${Environment}-dispatch-log" not in data, "the original single-key table is removed"
     table = data[data.index("  NotificationLogTable:"):]
     table = table[:table.index("\n  # ====")]
     assert "TableName: !Sub medislot-${Environment}-notification-log" in table
     assert re.search(r"AttributeName: recipient\s+KeyType: HASH", table)
     assert re.search(r"AttributeName: dispatchSortKey\s+KeyType: RANGE", table)
     assert re.search(r"TimeToLiveSpecification:\s+AttributeName: ttl\s+Enabled: true", table)
-    assert "  DispatchLogTable:" in data, "the old table stays until its rows expire"
 
     app = (ROOT / "cloudformation/application-stack.yaml").read_text()
     assert app.count("DISPATCH_LOG_TABLE_NAME: !Ref NotificationLogTableName") == 2      # notification + reminder
-    assert app.count("LEGACY_DISPATCH_LOG_TABLE_NAME: !Ref DispatchLogTableName") == 2
+    assert "LEGACY_DISPATCH_LOG_TABLE_NAME" not in app and "DispatchLogTableName" not in app
 
     iam = (ROOT / "cloudformation/iam-stack.yaml").read_text()
-    for policy in ("NotificationDispatchLog", "ReminderDispatchLog"):
-        block = iam[iam.index(f"PolicyName: {policy}"):]
-        block = block[:block.index("- PolicyName:", 10)]
-        assert "table/medislot-${Environment}-notification-log" in block
-        legacy = block[block.index("Previous dispatch log"):]
-        assert "dynamodb:GetItem" in legacy and "PutItem" not in legacy, "old table is read-only"
+    assert "table/medislot-${Environment}-dispatch-log" not in iam
+    assert iam.count("table/medislot-${Environment}-notification-log") == 2
 
     workflow = (ROOT / ".github/workflows/deploy.yaml").read_text()
     assert "NotificationLogTableName=medislot-dev-notification-log" in workflow
+    assert "DispatchLogTableName=" not in workflow, "a parameter the template lacks fails the deploy"
+
+
+def test_legacy_check_also_works_for_a_table_in_the_new_layout():
+    entry = booked_entry()
+    legacy = FakeTable()
+    legacy.items[("patient-7", entry["dispatchSortKey"])] = {"status": "SENT", "claimedAt": repos.ist_iso(CLAIMED)}
+    log = repos.DynamoDispatchLog(FakeTable(), legacy_table=legacy, legacy_key="recipient")
+    assert log.claim(entry, CLAIMED + 60, EXPIRES) is False
+    fresh = {"status": "PENDING", "claimedAt": repos.ist_iso(CLAIMED + 50)}
+    legacy.items[("patient-7", entry["dispatchSortKey"])] = fresh
+    assert repos.DynamoDispatchLog(FakeTable(), legacy_table=legacy, legacy_key="recipient") \
+        .claim(entry, CLAIMED + 60, EXPIRES) is False                    # in progress elsewhere
+    assert repos.DynamoDispatchLog(FakeTable(), legacy_table=legacy, legacy_key="recipient") \
+        .claim(entry, CLAIMED + 400, EXPIRES) is True                    # stale: may be taken over
+
+
+@pytest.mark.parametrize("code", ["ResourceNotFoundException", "AccessDeniedException"])
+def test_a_deleted_or_unreadable_legacy_table_never_blocks_email(code):
+    class Gone(FakeTable):
+        def get_item(self, Key, ConsistentRead=True):
+            raise ClientError({"Error": {"Code": code}}, "GetItem")
+
+    for key in ("dispatchId", "recipient"):
+        log = repos.DynamoDispatchLog(FakeTable(), legacy_table=Gone(), legacy_key=key)
+        assert log.claim(booked_entry(), CLAIMED, EXPIRES) is True
+
+
+def test_other_legacy_errors_still_stop_the_send_for_a_retry():
+    class Throttled(FakeTable):
+        def get_item(self, Key, ConsistentRead=True):
+            raise ClientError({"Error": {"Code": "ProvisionedThroughputExceededException"}}, "GetItem")
+
+    with pytest.raises(ClientError):
+        repos.DynamoDispatchLog(FakeTable(), legacy_table=Throttled()).claim(booked_entry(), CLAIMED, EXPIRES)
