@@ -34,7 +34,26 @@ REGION = os.environ.get("AWS_REGION", "ap-southeast-2")
 IST = timezone(timedelta(hours=5, minutes=30))
 ENVIRONMENT = os.environ.get("ENVIRONMENT", "dev")
 MAX_RETRIES = int(os.environ.get("BOOKING_MAX_RETRIES", "5"))
-MAX_ACTIVE_APPOINTMENTS = int(os.environ.get("MAX_ACTIVE_APPOINTMENTS_PER_PATIENT", "5"))
+# Business rule: a patient may hold at most 3 ACTIVE appointments at a time.
+# Active = CONFIRMED (or legacy BOOKED) and not yet started. The environment
+# variable can only lower the limit, never raise it above 3.
+MAX_ACTIVE_APPOINTMENTS_LIMIT = 3
+MAX_ACTIVE_APPOINTMENTS = max(1, min(
+    MAX_ACTIVE_APPOINTMENTS_LIMIT,
+    int(os.environ.get("MAX_ACTIVE_APPOINTMENTS_PER_PATIENT", str(MAX_ACTIVE_APPOINTMENTS_LIMIT))),
+))
+ACTIVE_LIMIT_MESSAGE = (
+    f"You already have {MAX_ACTIVE_APPOINTMENTS} active appointments, which is the maximum allowed. "
+    "Please cancel an upcoming appointment, or wait until one is completed, before booking another."
+)
+# Business rule: a patient may have at most N appointments with the same doctor
+# in one calendar week (Monday 00:00 to Sunday 23:59 IST), counted by the week
+# the appointment STARTS in. Cancelled appointments do not count; completed and
+# no-show appointments in that week do, because they used the doctor's time.
+MAX_APPOINTMENTS_PER_DOCTOR_PER_WEEK = max(1, int(
+    os.environ.get("MAX_APPOINTMENTS_PER_DOCTOR_PER_WEEK", "3")
+))
+WEEKLY_LIMIT_STATUSES = ("CONFIRMED", "BOOKED", "COMPLETED", "NO_SHOW")
 IDEMPOTENCY_TTL_SECONDS = 24 * 60 * 60
 
 secrets_client = boto3.client("secretsmanager", region_name=REGION)
@@ -139,7 +158,48 @@ def normalise_slot_time(value):
     return parsed.isoformat(timespec="seconds"), parsed.replace(tzinfo=None)
 
 
-def emit_metric(name, value=1, dimensions=None):
+def ist_week_bounds(start_at_ist):
+    """Return [Monday 00:00, next Monday 00:00) in IST for a naive IST datetime."""
+    week_start = datetime.combine(
+        (start_at_ist - timedelta(days=start_at_ist.weekday())).date(), datetime.min.time()
+    )
+    return week_start, week_start + timedelta(days=7)
+
+
+def weekly_doctor_limit_message(week_start):
+    week_end = week_start + timedelta(days=6)
+    return (
+        f"You can book at most {MAX_APPOINTMENTS_PER_DOCTOR_PER_WEEK} appointments with the same "
+        f"doctor in one week (Monday to Sunday). The week of {week_start:%d %b} to "
+        f"{week_end:%d %b %Y} is already full. Please choose a slot in another week."
+    )
+
+
+def enforce_weekly_doctor_limit(cursor, patient_id, doctor_id, start_at_ist, exclude_appointment_id=None):
+    """Raise 409 when the patient already has the weekly maximum with this doctor.
+
+    Callers must already hold the patient row lock (SELECT ... FOR UPDATE) so
+    two concurrent requests cannot both pass the count.
+    """
+    week_start, week_end = ist_week_bounds(start_at_ist)
+    placeholders = ", ".join(["%s"] * len(WEEKLY_LIMIT_STATUSES))
+    sql = (
+        "SELECT COUNT(*) AS doctor_week_count FROM appointments "
+        "WHERE patient_id = %s AND doctor_id = %s "
+        f"AND status IN ({placeholders}) "
+        "AND start_at_ist >= %s AND start_at_ist < %s"
+    )
+    params = [int(patient_id), int(doctor_id), *WEEKLY_LIMIT_STATUSES, week_start, week_end]
+    if exclude_appointment_id is not None:
+        sql += " AND appointment_id <> %s"
+        params.append(int(exclude_appointment_id))
+    cursor.execute(sql, tuple(params))
+    count = int((cursor.fetchone() or {}).get("doctor_week_count") or 0)
+    if count >= MAX_APPOINTMENTS_PER_DOCTOR_PER_WEEK:
+        raise ApiError(409, weekly_doctor_limit_message(week_start))
+
+
+def emit_metric(name, value=1, dimensions=None, unit="Count"):
     try:
         metric_dimensions = [{"Name": "Environment", "Value": ENVIRONMENT}]
         for key, item in (dimensions or {}).items():
@@ -150,7 +210,7 @@ def emit_metric(name, value=1, dimensions=None):
                 "MetricName": name,
                 "Dimensions": metric_dimensions,
                 "Value": float(value),
-                "Unit": "Count",
+                "Unit": unit,
             }],
         )
     except Exception:
@@ -200,39 +260,61 @@ def get_slot(doctor_id, slot_time):
 def reserve_slot(doctor_id, slot_time):
     """Reserve exactly one seat using optimistic concurrency and bounded retry."""
     retries = 0
+    allowed_statuses = {
+        "AVAILABLE", "OPEN", "PARTIALLY_BOOKED", "BOOKED",
+        "FULL", "FULL_BOOKED", "FULLY_BOOKED",
+    }
     for attempt in range(MAX_RETRIES):
         slot = get_slot(doctor_id, slot_time)
-        if str(slot.get("status", "")).upper() != "AVAILABLE" or slot.get("isBlackout") is True:
-            raise ApiError(409, "This appointment slot is not available")
+        current_status = str(slot.get("status", "AVAILABLE")).upper()
+        if current_status not in allowed_statuses or slot.get("isBlackout") is True:
+            raise ApiError(409, "This appointment slot is blocked or unavailable")
 
         capacity = int(slot.get("capacity", 1))
-        booked = int(slot.get("bookedCount", 0))
-        version = int(slot.get("version", 1))
-        if booked >= capacity:
+        booked = booked_count_value(slot.get("bookedCount", 0))
+        # Seats held for a waitlist offer are not bookable by anyone else.
+        held = booked_count_value(slot.get("heldCount", 0))
+        revision = int(slot.get("seatRevision", 0) or 0)
+        if capacity < 1 or booked + held >= capacity:
             emit_metric("BookingConflictRetries", retries)
+            emit_metric("BookingsRejectedFull", 1)
             raise ApiError(409, "This appointment slot is full")
 
+        next_booked = booked + 1
+        next_status = slot_status_for_counts(next_booked, capacity)
         try:
             slots_table.update_item(
                 Key={"doctorId": str(doctor_id), "slotTime": slot_time},
-                UpdateExpression="SET #booked = #booked + :one, #version = #version + :one",
+                UpdateExpression=(
+                    "SET #booked = :next_booked, #status = :next_status, "
+                    "#revision = :next_revision"
+                ),
                 ConditionExpression=(
-                    "#version = :version AND #booked = :booked "
-                    "AND #booked < #capacity AND #status = :available "
-                    "AND #blackout = :false"
+                    "#booked = :current_booked AND #booked < :capacity "
+                    "AND (attribute_not_exists(#revision) OR #revision = :revision) "
+                    "AND #status IN (:available, :open, :partial, :booked, :full, :full_booked, :fully_booked) "
+                    "AND (attribute_not_exists(#blackout) OR #blackout = :false)"
                 ),
                 ExpressionAttributeNames={
                     "#booked": "bookedCount",
-                    "#version": "version",
-                    "#capacity": "capacity",
+                    "#revision": "seatRevision",
                     "#status": "status",
                     "#blackout": "isBlackout",
                 },
                 ExpressionAttributeValues={
-                    ":one": 1,
-                    ":version": version,
-                    ":booked": booked,
+                    ":next_booked": next_booked,
+                    ":current_booked": booked,
+                    ":capacity": capacity,
+                    ":revision": revision,
+                    ":next_revision": revision + 1,
+                    ":next_status": next_status,
                     ":available": "AVAILABLE",
+                    ":open": "OPEN",
+                    ":partial": "PARTIALLY_BOOKED",
+                    ":booked": "BOOKED",
+                    ":full": "FULL",
+                    ":full_booked": "FULL_BOOKED",
+                    ":fully_booked": "FULLY_BOOKED",
                     ":false": False,
                 },
             )
@@ -251,66 +333,259 @@ def reserve_slot(doctor_id, slot_time):
 
     emit_metric("BookingConflictRetries", retries)
     latest = get_slot(doctor_id, slot_time)
-    if int(latest.get("bookedCount", 0)) >= int(latest.get("capacity", 1)):
+    if booked_count_value(latest.get("bookedCount", 0)) >= int(latest.get("capacity", 1)):
+        emit_metric("BookingsRejectedFull", 1)
         raise ApiError(409, "This appointment slot is full")
     raise ApiError(409, "Booking could not be completed due to concurrent requests. Please retry.")
 
 
 def release_reserved_seat(doctor_id, slot_time, slot_id):
-    """Compensate a seat reservation when the RDS appointment insert fails."""
+    """Compensate a failed RDS insert using the same numeric CAS as booking."""
+    slot = get_slot(doctor_id, slot_time)
+    booked = booked_count_value(slot.get("bookedCount", 0))
+    revision = int(slot.get("seatRevision", 0) or 0)
+    if booked <= 0:
+        return
+    next_booked = max(0, booked - 1)
     slots_table.update_item(
         Key={"doctorId": str(doctor_id), "slotTime": slot_time},
-        UpdateExpression="SET #booked = #booked - :one, #version = #version + :one",
-        ConditionExpression="#booked > :zero AND slotId = :slot_id",
-        ExpressionAttributeNames={"#booked": "bookedCount", "#version": "version"},
-        ExpressionAttributeValues={":one": 1, ":zero": 0, ":slot_id": slot_id},
+        UpdateExpression=(
+            "SET #booked = :next_booked, #status = :next_status, "
+            "#revision = :next_revision"
+        ),
+        ConditionExpression=(
+            "slotId = :slot_id AND #booked = :current_booked AND #booked > :zero AND "
+            "(attribute_not_exists(#revision) OR #revision = :revision)"
+        ),
+        ExpressionAttributeNames={
+            "#booked": "bookedCount", "#status": "status", "#revision": "seatRevision"
+        },
+        ExpressionAttributeValues={
+            ":next_booked": next_booked,
+            ":current_booked": booked,
+            ":zero": 0,
+            ":next_status": slot_status_for_counts(next_booked, slot.get("capacity", 1)),
+            ":next_revision": revision + 1,
+            ":revision": revision,
+            ":slot_id": slot_id,
+        },
     )
 
 
-def release_cancelled_seat_once(appointment_id, doctor_id, slot_time, slot_id):
-    """Release a cancelled appointment seat exactly once using a DynamoDB transaction."""
-    marker = f"SEAT_RELEASE#{appointment_id}"
-    client = dynamodb.meta.client
+def booked_count_value(value):
+    """Read current numeric counters and legacy map/list counters safely."""
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        raise ValueError("bookedCount must not be a boolean")
+    if isinstance(value, (int, float, Decimal)):
+        return max(0, int(value))
+    if isinstance(value, dict):
+        # Support common legacy map shapes before falling back to a map of
+        # appointment IDs, where each entry represents one occupied seat.
+        for key in ("count", "booked", "bookedCount", "booked_count", "total"):
+            if key in value:
+                return booked_count_value(value[key])
+        for key in ("appointments", "bookings", "appointmentIds", "bookingIds"):
+            if key in value:
+                return booked_count_value(value[key])
+        return len(value)
+    if isinstance(value, (list, tuple, set)):
+        return len(value)
     try:
-        client.transact_write_items(TransactItems=[
-            {
-                "Update": {
-                    "TableName": slots_table.name,
-                    "Key": {
-                        "doctorId": {"S": str(doctor_id)},
-                        "slotTime": {"S": slot_time},
-                    },
-                    "UpdateExpression": "SET bookedCount = bookedCount - :one, #v = #v + :one",
-                    "ConditionExpression": "bookedCount > :zero AND slotId = :slot_id",
-                    "ExpressionAttributeNames": {"#v": "version"},
-                    "ExpressionAttributeValues": {
-                        ":one": {"N": "1"},
-                        ":zero": {"N": "0"},
-                        ":slot_id": {"S": slot_id},
-                    },
-                }
-            },
-            {
-                "Put": {
-                    "TableName": idempotency_table.name,
-                    "Item": {
-                        "idemKey": {"S": marker},
-                        "status": {"S": "COMPLETE"},
-                    },
-                    "ConditionExpression": "attribute_not_exists(idemKey)",
-                }
-            },
-        ])
-        return True
-    except ClientError as error:
-        code = error.response.get("Error", {}).get("Code")
-        if code == "TransactionCanceledException":
-            marker_result = idempotency_table.get_item(
-                Key={"idemKey": marker}, ConsistentRead=True
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        raise ValueError("Unsupported bookedCount value")
+
+
+def slot_status_for_counts(booked, capacity):
+    """Return the persisted slot state from the numeric seat counters."""
+    booked = max(0, int(booked))
+    capacity = max(1, int(capacity))
+    if booked >= capacity:
+        return "FULLY_BOOKED"
+    if booked > 0:
+        return "PARTIALLY_BOOKED"
+    return "AVAILABLE"
+
+
+BLOCKED_SLOT_STATUSES = {
+    "BLACKOUT", "INACTIVE", "SLOT_CANCELLED_BY_DOCTOR", "CANCELLED", "CANCELLING",
+}
+
+
+def release_cancelled_seat_once(appointment_id, doctor_id, slot_time, slot_id, cancellation_type="PATIENT"):
+    """Free one seat for one cancelled appointment, exactly once.
+
+    Uses a single conditional UpdateItem on the slot, the same write pattern the
+    booking path uses. It no longer uses TransactWriteItems. Idempotency lives on
+    the slot itself:
+
+      * ``releasedAppointments`` (string set) records every released appointment.
+        The write adds this appointment's id in the same request that decrements
+        ``bookedCount``, and the condition ``NOT contains(...)`` rejects a second
+        release of the same appointment.
+      * ``seatRevision`` is checked and bumped, so a release and a booking cannot
+        interleave on the same slot.
+
+    Appointments released by the previous transactional code are recognised by
+    their ``SEAT_RELEASE#<appointment_id>`` marker and are never released again.
+    Returns True when this call freed a seat, False when nothing was freed.
+    """
+    legacy_marker = f"SEAT_RELEASE#{appointment_id}"
+    if idempotency_table.get_item(Key={"idemKey": legacy_marker}, ConsistentRead=True).get("Item"):
+        return False
+
+    token = str(appointment_id)
+    key = {"doctorId": str(doctor_id), "slotTime": slot_time}
+
+    for attempt in range(5):
+        slot = slots_table.get_item(Key=key, ConsistentRead=True).get("Item")
+        if not slot:
+            raise ApiError(409, "The appointment slot no longer exists")
+
+        if token in (slot.get("releasedAppointments") or set()):
+            return False
+
+        raw_booked = slot.get("bookedCount", 0)
+        if isinstance(raw_booked, bool) or not isinstance(raw_booked, (int, Decimal)):
+            # Legacy Map/List counters are not repaired automatically: a
+            # wrong guess would change the seat count. Fail loudly instead.
+            raise ApiError(409, "Slot seat counter needs manual repair before this cancellation can be applied")
+        booked = int(raw_booked)
+        if booked <= 0:
+            return False
+
+        revision = int(slot.get("seatRevision", 0) or 0)
+        capacity = max(1, int(slot.get("capacity", 1) or 1))
+        current_status = str(slot.get("status", "AVAILABLE")).upper()
+        next_booked = booked - 1
+
+        if str(cancellation_type).upper() == "DOCTOR":
+            next_status = "SLOT_CANCELLED_BY_DOCTOR"
+        elif slot.get("isBlackout") is True or current_status in BLOCKED_SLOT_STATUSES:
+            # Never reopen a blackout, inactive, or doctor-cancelled slot.
+            next_status = current_status
+        else:
+            next_status = slot_status_for_counts(next_booked, capacity)
+
+        values = {
+            ":booked": booked,
+            ":next_booked": next_booked,
+            ":next_status": next_status,
+            ":next_revision": revision + 1,
+            ":token": token,
+            ":appt": {token},
+        }
+        if "seatRevision" in slot:
+            revision_condition = "#revision = :revision"
+            values[":revision"] = revision
+        else:
+            revision_condition = "attribute_not_exists(#revision)"
+
+        try:
+            slots_table.update_item(
+                Key=key,
+                UpdateExpression=(
+                    "SET #booked = :next_booked, #status = :next_status, "
+                    "#revision = :next_revision ADD #released :appt"
+                ),
+                ConditionExpression=(
+                    f"#booked = :booked AND {revision_condition} "
+                    "AND NOT contains(#released, :token)"
+                ),
+                ExpressionAttributeNames={
+                    "#booked": "bookedCount",
+                    "#status": "status",
+                    "#revision": "seatRevision",
+                    "#released": "releasedAppointments",
+                },
+                ExpressionAttributeValues=values,
             )
-            if marker_result.get("Item"):
-                return False  # It was already released by an earlier retry.
-        raise
+            logger.info(
+                "Cancelled appointment seat released appointment_id=%s doctor_id=%s "
+                "booked_count=%s->%s status=%s->%s attempt=%s",
+                appointment_id, doctor_id, booked, next_booked,
+                current_status, next_status, attempt + 1,
+            )
+            return True
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                logger.exception("Seat release update failed appointment_id=%s", appointment_id)
+                raise
+            # Either a concurrent booking/release changed the slot, or this
+            # appointment was just released by a duplicate request. Re-read and
+            # decide again; the idempotency check at the top handles the latter.
+            logger.info(
+                "Seat release conflict appointment_id=%s attempt=%s", appointment_id, attempt + 1,
+            )
+            time.sleep(min(0.025 * (2 ** attempt) + random.uniform(0, 0.025), 0.25))
+
+    raise ApiError(503, "Slot availability changed during cancellation. Retry the cancellation.")
+
+
+def appointment_slot_time(appointment_row):
+    """Return the DynamoDB slotTime key for a persisted appointment row.
+
+    The slotId stored in RDS encodes the slot's composite identity as
+    ``doctorId#hospitalId#consultationTypeId#slotTime`` (e.g.
+    ``42#7#3#2026-12-01T09:00:00+05:30``).  Extracting the last segment gives
+    the exact string stored as the DynamoDB sort key, avoiding any risk of
+    timezone rounding when reconstructing it from start_at_ist.
+
+    For legacy rows whose slot_id is an opaque identifier that does not embed
+    the time, the function falls back to deriving the key from start_at_ist
+    (the MySQL DATETIME column, which pymysql returns without tzinfo).
+    """
+    slot_id = str(appointment_row.get("slot_id") or "")
+    if "#" in slot_id:
+        candidate = slot_id.rsplit("#", 1)[-1]
+        try:
+            # Validate the candidate is a parseable ISO-8601 datetime.
+            datetime.fromisoformat(candidate.replace("Z", "+00:00"))
+            return candidate
+        except ValueError:
+            pass
+    # Fallback: reconstruct from the MySQL DATETIME (naive → attach IST).
+    start = appointment_row["start_at_ist"]
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=IST)
+    slot_time, _ = normalise_slot_time(start.isoformat(timespec="seconds"))
+    return slot_time
+
+
+def _format_ist_time(value):
+    """Format a database datetime as a human-readable IST time (e.g. 9:00 AM)."""
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if not isinstance(value, datetime):
+        return str(value)
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=IST)
+    else:
+        value = value.astimezone(IST)
+    # %-I is not supported on every platform (notably Windows).
+    return value.strftime("%I:%M %p").lstrip("0")
+
+
+def doctor_conflict_message(cursor, appointment_id):
+    """Name the other session that blocks the doctor, so the cause is visible."""
+    cursor.execute(
+        """SELECT a.start_at_ist, a.end_at_ist, ct.type_name
+             FROM appointments a
+             LEFT JOIN consultation_types ct ON ct.consultation_type_id = a.consultation_type_id
+            WHERE a.appointment_id = %s""",
+        (int(appointment_id),),
+    )
+    row = cursor.fetchone() or {}
+    if not row.get("start_at_ist"):
+        return "This doctor already has a different session booked during the selected time."
+    kind = f" ({row['type_name']})" if row.get("type_name") else ""
+    return (
+        f"This doctor already has a different session{kind} booked from "
+        f"{_format_ist_time(row['start_at_ist'])} to {_format_ist_time(row['end_at_ist'])} (IST) "
+        "that overlaps the selected time. Please choose another slot."
+    )
 
 
 def request_hash(patient_id, doctor_id, slot_time):
@@ -491,28 +766,80 @@ def book_appointment(event, patient_id, request_id):
                 ):
                     raise ApiError(409, "The doctor, hospital or consultation type is not active")
 
+                # Serialize bookings for the same doctor before checking time
+                # conflicts. This prevents two different patients from passing
+                # the overlap check concurrently.
+                cursor.execute(
+                    "SELECT doctor_id FROM doctors WHERE doctor_id = %s FOR UPDATE",
+                    (doctor_id,),
+                )
+                if not cursor.fetchone():
+                    raise ApiError(409, "The selected doctor is no longer available")
+
+                # Reject any overlapping active appointment for this doctor.
+                # Half-open intervals allow back-to-back appointments:
+                # 10:00-10:30 and 10:30-11:00 do not overlap.
+                # Appointments in the SAME slot are seats of one session (e.g. a
+                # Health Camp with capacity 10), not a conflict: the DynamoDB
+                # seat counter in reserve_slot() already caps them at capacity.
+                cursor.execute(
+                    """SELECT appointment_id
+                       FROM appointments
+                       WHERE doctor_id = %s
+                         AND status IN ('CONFIRMED', 'BOOKED')
+                         AND start_at_ist < %s
+                         AND end_at_ist > %s
+                         AND slot_id <> %s
+                       LIMIT 1
+                       FOR UPDATE""",
+                    (doctor_id, mysql_end, mysql_start, slot_id),
+                )
+                conflict = cursor.fetchone()
+                if conflict:
+                    raise ApiError(409, doctor_conflict_message(cursor, conflict["appointment_id"]))
+
+                # start_at_ist is IST wall-clock time while RDS NOW() is UTC,
+                # so compare against the current IST time computed here.
+                now_ist = datetime.now(IST).replace(tzinfo=None)
                 cursor.execute(
                     """SELECT COUNT(*) AS active_count
                        FROM appointments
                        WHERE patient_id = %s
-                         AND status = 'BOOKED'
-                         AND start_at_ist >= NOW()""",
-                    (patient_id,),
+                         AND status IN ('CONFIRMED', 'BOOKED')
+                         AND start_at_ist >= %s""",
+                    (patient_id, now_ist),
                 )
                 active_count = int(cursor.fetchone()["active_count"])
                 if active_count >= MAX_ACTIVE_APPOINTMENTS:
-                    raise ApiError(409, "You have reached the maximum number of active appointments")
+                    raise ApiError(409, ACTIVE_LIMIT_MESSAGE)
+
+                enforce_weekly_doctor_limit(cursor, patient_id, doctor_id, mysql_start)
 
                 cursor.execute(
                     """SELECT appointment_id FROM appointments
-                       WHERE patient_id = %s AND slot_id = %s AND status = 'BOOKED'
+                       WHERE patient_id = %s AND slot_id = %s AND status IN ('CONFIRMED', 'BOOKED')
                        LIMIT 1""",
                     (patient_id, slot_id),
                 )
                 if cursor.fetchone():
                     raise ApiError(409, "You already have an active booking for this slot")
 
-                fee = Decimal(str(slot.get("consultationFee", "0.00"))).quantize(
+                # RDS is the source of truth for consultation pricing.
+                # DynamoDB slot fee is a cached value and may be stale.
+                cursor.execute(
+                    """SELECT consultation_fee
+                       FROM consultation_types
+                       WHERE consultation_type_id = %s
+                         AND (doctor_id IS NULL OR doctor_id = %s)
+                         AND is_active = TRUE
+                       FOR UPDATE""",
+                    (int(slot["consultationTypeId"]), doctor_id),
+                )
+                consultation_type = cursor.fetchone()
+                if not consultation_type:
+                    raise ApiError(409, "The selected consultation type is no longer available")
+
+                fee = Decimal(str(consultation_type["consultation_fee"] or "0.00")).quantize(
                     Decimal("0.01"), rounding=ROUND_HALF_UP
                 )
                 cursor.execute(
@@ -521,7 +848,7 @@ def book_appointment(event, patient_id, request_id):
                         slot_id, start_at_ist, end_at_ist, timezone, status,
                         consultation_fee, idempotency_key)
                        VALUES (%s, %s, %s, %s, %s, %s, %s, 'Asia/Kolkata',
-                               'BOOKED', %s, %s)""",
+                               'CONFIRMED', %s, %s)""",
                     (
                         patient_id, doctor_id, int(slot["hospitalId"]),
                         int(slot["consultationTypeId"]), slot_id,
@@ -547,7 +874,7 @@ def book_appointment(event, patient_id, request_id):
             "start_at_ist": mysql_start.isoformat(),
             "end_at_ist": mysql_end.isoformat(),
             "consultation_fee": str(fee),
-            "status": "BOOKED",
+            "status": "CONFIRMED",
         }
         try:
             complete_idempotency(idem_key, appointment)
@@ -555,6 +882,15 @@ def book_appointment(event, patient_id, request_id):
             # RDS is the system of record. A replay can recover this appointment
             # from appointments.idempotency_key if this status write fails.
             logger.exception("Could not mark idempotency record COMPLETE key=%s", idem_key)
+        # Publish business metrics only after the RDS booking has committed.
+        emit_metric("AppointmentsBooked", 1)
+        capacity = max(1, int(slot.get("capacity", 1)))
+        booked_after_reservation = booked_count_value(slot.get("bookedCount", 0)) + 1
+        emit_metric(
+            "SlotUtilisationPercent",
+            min(100.0, (booked_after_reservation / capacity) * 100.0),
+            unit="Percent",
+        )
         publish_event("AppointmentBooked", appointment)
         logger.info(
             "APPOINTMENT BOOKED appointment_id=%s patient_id=%s doctor_id=%s slot_id=%s conflict_retries=%s",
@@ -601,6 +937,7 @@ def get_refund_tiers():
             "name": name,
             "minimum_hours_before": threshold,
             "refund_percentage": percentage,
+            "exclusive_minimum": bool(tier.get("exclusive_minimum", False)),
         })
     normalised.sort(key=lambda item: item["minimum_hours_before"], reverse=True)
     if normalised[-1]["minimum_hours_before"] != 0:
@@ -609,7 +946,7 @@ def get_refund_tiers():
 
 
 def calculate_refund_tier(appointment_start, now, tiers):
-    """The threshold is inclusive: the exact cutoff receives that tier's percentage."""
+    """Select a refund band; exclusive_minimum supports the strict >48-hour tier."""
     if appointment_start.tzinfo is None:
         appointment_start = appointment_start.replace(tzinfo=IST)
     if now.tzinfo is None:
@@ -617,12 +954,101 @@ def calculate_refund_tier(appointment_start, now, tiers):
     seconds_before = Decimal(str((appointment_start - now).total_seconds()))
     hours_before = seconds_before / Decimal("3600")
     for tier in tiers:
-        if hours_before >= tier["minimum_hours_before"]:
+        threshold = tier["minimum_hours_before"]
+        if (hours_before > threshold) if tier.get("exclusive_minimum", False) else (hours_before >= threshold):
             return tier
     return tiers[-1]
 
 
-def cancel_appointment(appointment_id, caller_id, role):
+def _doctor_cancel_closes_slot(appointment_id, doctor_id, reason):
+    """Decide whether a doctor's cancel of one appointment closes its whole slot.
+
+    It does when the doctor is clearing time for a blackout, or when the slot has
+    a single seat (cancelling its booking is cancelling the slot). Either way the
+    waitlist is cancelled and notified instead of being offered the seat. A
+    multi-seat slot (health camp) cancelled for another reason keeps the existing
+    behaviour: the one seat is freed and offered to the waitlist.
+
+    Returns (appointment_row, slot_time) to delegate, or None to use the normal path.
+    """
+    connection = connect_db()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """SELECT appointment_id, doctor_id, slot_id, start_at_ist, status, consultation_fee
+                   FROM appointments WHERE appointment_id = %s""",
+                (appointment_id,),
+            )
+            row = cursor.fetchone()
+    finally:
+        connection.close()
+    if not row or int(row["doctor_id"]) != int(doctor_id):
+        return None  # the normal path returns the 404
+    slot_time = appointment_slot_time(row)
+    try:
+        slot = get_slot(doctor_id, slot_time)
+    except ApiError:
+        return None
+    status = str(row["status"]).upper()
+    if status in {"BOOKED", "CONFIRMED"}:
+        if row["start_at_ist"] <= datetime.now(IST).replace(tzinfo=None):
+            return None  # the normal path returns the 409
+        capacity = max(1, int(slot.get("capacity") or 1))
+        if reason == "BLACKOUT" or capacity == 1:
+            return row, slot_time
+        return None
+    # A retry after a slot cancellation stopped part-way: finish the clean-up.
+    if status == "CANCELLED_BY_DOCTOR" and str(slot.get("status", "")).upper() in {
+        "SLOT_CANCELLED_BY_DOCTOR", "CANCELLING",
+    }:
+        return row, slot_time
+    return None
+
+
+def _cancel_by_closing_slot(appointment_id, doctor_id, reason, row, slot_time):
+    already_cancelled = str(row["status"]).upper() == "CANCELLED_BY_DOCTOR"
+    outcome = cancel_doctor_slot_at(doctor_id, slot_time, reason=reason)
+    fee = Decimal(str(row.get("consultation_fee") or "0.00"))
+    mine = next((item for item in outcome["appointments"]
+                 if int(item["appointment_id"]) == int(appointment_id)), None)
+    if mine is None:
+        # Cancelled by someone else in the meantime (e.g. the patient): report
+        # this appointment's own ledger entry through the normal path.
+        return None
+    logger.info(
+        "DOCTOR CANCEL CLOSED SLOT appointment_id=%s slot_id=%s reason=%s cancelled=%s waitlist=%s",
+        appointment_id, outcome.get("slot_id"), reason or "SLOT_CANCELLED",
+        outcome.get("cancelled_appointments"), outcome.get("waitlist_cleanup"),
+    )
+    # Same response shape as a normal cancellation, plus what else changed.
+    return {
+        "appointment_id": appointment_id,
+        "status": "CANCELLED_BY_DOCTOR",
+        "cancellation_type": "DOCTOR",
+        "refund_tier": "DOCTOR_FULL",
+        "original_fee": str(fee),
+        "refund_percentage": "100",
+        "deduction_percentage": "0",
+        "refund_amount": str(mine["refund_amount"]),
+        "already_cancelled": already_cancelled,
+        "slot_cancelled": True,
+        "cancelled_appointments": outcome.get("cancelled_appointments", 0),
+        "waitlist_cleanup": outcome.get("waitlist_cleanup"),
+    }
+
+
+def cancel_appointment(appointment_id, caller_id, role, reason=None):
+    if role == "doctor":
+        closing = _doctor_cancel_closes_slot(appointment_id, caller_id, reason)
+        if closing:
+            result = _cancel_by_closing_slot(appointment_id, caller_id, reason, *closing)
+            if result is not None:
+                return result
+    return _cancel_single_appointment(appointment_id, caller_id, role)
+
+
+def _cancel_single_appointment(appointment_id, caller_id, role):
+    """Cancel one appointment and free its seat for the waitlist (unchanged behaviour)."""
     connection = connect_db()
     already_cancelled = False
     try:
@@ -641,7 +1067,7 @@ def cancel_appointment(appointment_id, caller_id, role):
             if role not in {"patient", "doctor"}:
                 raise ApiError(403, "Only the patient or treating doctor can cancel this appointment")
 
-            if appointment["status"] == "CANCELLED":
+            if str(appointment["status"]).upper() in {"CANCELLED", "CANCELLED_BY_PATIENT", "CANCELLED_BY_DOCTOR"}:
                 cursor.execute(
                     """SELECT cancellation_type, original_fee, refund_percentage,
                               refund_amount, refund_tier
@@ -662,7 +1088,7 @@ def cancel_appointment(appointment_id, caller_id, role):
                 original_fee = Decimal(str(existing_refund["original_fee"]))
                 refund_amount = Decimal(str(existing_refund["refund_amount"]))
                 already_cancelled = True
-            elif appointment["status"] != "BOOKED":
+            elif str(appointment["status"]).upper() not in {"BOOKED", "CONFIRMED"}:
                 raise ApiError(409, "Only booked appointments can be cancelled")
             else:
                 now = datetime.now(IST)
@@ -695,10 +1121,10 @@ def cancel_appointment(appointment_id, caller_id, role):
                 )
                 cursor.execute(
                     """UPDATE appointments
-                       SET status = 'CANCELLED', cancelled_at_ist = %s,
+                       SET status = %s, cancelled_at_ist = %s,
                            updated_at = CURRENT_TIMESTAMP
-                       WHERE appointment_id = %s AND status = 'BOOKED'""",
-                    (now.replace(tzinfo=None), appointment_id),
+                       WHERE appointment_id = %s AND status IN ('CONFIRMED', 'BOOKED')""",
+                    ("CANCELLED_BY_DOCTOR" if cancellation_type == "DOCTOR" else "CANCELLED_BY_PATIENT", now.replace(tzinfo=None), appointment_id),
                 )
                 connection.commit()
     except Exception:
@@ -707,27 +1133,22 @@ def cancel_appointment(appointment_id, caller_id, role):
     finally:
         connection.close()
 
-    slot_time, _ = normalise_slot_time(
-        appointment["start_at_ist"].replace(tzinfo=IST).isoformat(timespec="seconds")
-    )
-    if already_cancelled and cancellation_type == "DOCTOR":
-        return {
-            "appointment_id": appointment_id,
-            "status": "CANCELLED",
-            "cancellation_type": cancellation_type,
-            "refund_tier": tier["name"],
-            "original_fee": str(original_fee),
-            "refund_percentage": str(tier["refund_percentage"]),
-            "refund_amount": str(refund_amount),
-            "already_cancelled": True,
-        }
+    slot_time = appointment_slot_time(appointment)
     try:
         released_now = release_cancelled_seat_once(
             appointment_id,
             int(appointment["doctor_id"]),
             slot_time,
             str(appointment["slot_id"]),
+            cancellation_type=cancellation_type,
         )
+    except ApiError:
+        # Re-raise domain errors (4xx) directly so the caller receives the
+        # correct status code and message. The original bare `except Exception`
+        # was catching ApiError (a subclass of Exception) and replacing it with
+        # a 503, which the frontend displayed as "MediSlot is temporarily
+        # unavailable" even for recoverable slot-contention errors.
+        raise
     except Exception:
         logger.exception(
             "Appointment cancellation is in RDS but DynamoDB seat release failed appointment_id=%s",
@@ -737,11 +1158,12 @@ def cancel_appointment(appointment_id, caller_id, role):
 
     result = {
         "appointment_id": appointment_id,
-        "status": "CANCELLED",
+        "status": "CANCELLED_BY_DOCTOR" if cancellation_type == "DOCTOR" else "CANCELLED_BY_PATIENT",
         "cancellation_type": cancellation_type,
         "refund_tier": tier["name"],
         "original_fee": str(original_fee),
         "refund_percentage": str(tier["refund_percentage"]),
+        "deduction_percentage": str(Decimal("100") - tier["refund_percentage"]),
         "refund_amount": str(refund_amount),
         "already_cancelled": already_cancelled,
     }
@@ -750,10 +1172,19 @@ def cancel_appointment(appointment_id, caller_id, role):
             "CancellationsByTier", 1,
             {"Tier": tier["name"], "CancellationType": cancellation_type},
         )
+        emit_metric("RefundAmountTotal", float(refund_amount), {"Currency": "INR"}, unit="None")
     # Re-publishing on a retry is intentional: consumers should be idempotent.
     # It allows recovery when the first invocation committed cancellation but
     # failed before publishing the events.
-    publish_event("AppointmentCancelled", result)
+    # The event also carries who and when (the API response does not change),
+    # so notifications can be logged by recipient and appointment time.
+    publish_event("AppointmentCancelled", {
+        **result,
+        "patient_id": int(appointment["patient_id"]),
+        "doctor_id": int(appointment["doctor_id"]),
+        "slot_id": str(appointment["slot_id"]),
+        "slot_time": slot_time,
+    })
     publish_event("SlotSeatFreed", {
         "slot_id": str(appointment["slot_id"]),
         "doctor_id": int(appointment["doctor_id"]),
@@ -764,30 +1195,37 @@ def cancel_appointment(appointment_id, caller_id, role):
     return result
 
 
+DOCTOR_CANCEL_REASONS = {"BLACKOUT"}
+
+
 def cancel_doctor_slot(event, doctor_id):
     body = parse_body(event)
-    slot_time, mysql_slot_time = normalise_slot_time(body.get("slot_time"))
+    reason = str(body.get("reason") or "").upper()
+    return cancel_doctor_slot_at(doctor_id, body.get("slot_time"),
+                                 reason=reason if reason in DOCTOR_CANCEL_REASONS else None)
+
+
+def cancel_doctor_slot_at(doctor_id, slot_time_value, reason=None):
+    """Cancel every booking in one slot, close the slot and clear its waitlist."""
+    slot_time, mysql_slot_time = normalise_slot_time(slot_time_value)
     if mysql_slot_time <= datetime.now(IST).replace(tzinfo=None):
         raise ApiError(409, "A slot in the past cannot be cancelled")
 
     slot = get_slot(doctor_id, slot_time)
     slot_id = str(slot.get("slotId") or "")
-    version = int(slot.get("version", 1))
     original_status = str(slot.get("status", "AVAILABLE"))
-    already_finalized = original_status == "CANCELLED"
+    already_finalized = original_status == "SLOT_CANCELLED_BY_DOCTOR"
 
     if not already_finalized and original_status != "CANCELLING":
         try:
             slots_table.update_item(
                 Key={"doctorId": str(doctor_id), "slotTime": slot_time},
-                UpdateExpression="SET #status = :cancelling, #version = #version + :one",
-                ConditionExpression="#version = :version AND #status = :available",
-                ExpressionAttributeNames={"#status": "status", "#version": "version"},
+                UpdateExpression="SET #status = :cancelling",
+                ConditionExpression="#status = :available",
+                ExpressionAttributeNames={"#status": "status"},
                 ExpressionAttributeValues={
                     ":cancelling": "CANCELLING",
-                    ":version": version,
                     ":available": original_status,
-                    ":one": 1,
                 },
             )
         except ClientError as error:
@@ -803,9 +1241,9 @@ def cancel_doctor_slot(event, doctor_id):
         with connection.cursor() as cursor:
             cursor.execute(
                 """SELECT * FROM appointments
-                   WHERE doctor_id = %s AND slot_id = %s AND status = 'BOOKED'
+                   WHERE doctor_id = %s AND start_at_ist = %s AND status IN ('CONFIRMED', 'BOOKED')
                    FOR UPDATE""",
-                (doctor_id, slot_id),
+                (doctor_id, mysql_slot_time),
             )
             appointments = cursor.fetchall()
             now = datetime.now(IST).replace(tzinfo=None)
@@ -821,10 +1259,10 @@ def cancel_doctor_slot(event, doctor_id):
                 )
                 cursor.execute(
                     """UPDATE appointments
-                       SET status = 'CANCELLED', cancelled_at_ist = %s,
+                       SET status = %s, cancelled_at_ist = %s,
                            updated_at = CURRENT_TIMESTAMP
-                       WHERE appointment_id = %s AND status = 'BOOKED'""",
-                    (now, appointment["appointment_id"]),
+                       WHERE appointment_id = %s AND status IN ('CONFIRMED', 'BOOKED')""",
+                    ("CANCELLED_BY_DOCTOR", now, appointment["appointment_id"]),
                 )
                 newly_cancelled.append(int(appointment["appointment_id"]))
 
@@ -835,10 +1273,10 @@ def cancel_doctor_slot(event, doctor_id):
                    FROM appointments a
                    JOIN refund_ledger r ON r.appointment_id = a.appointment_id
                    WHERE a.doctor_id = %s
-                     AND a.slot_id = %s
-                     AND a.status = 'CANCELLED'
+                     AND a.start_at_ist = %s
+                     AND a.status IN ('CANCELLED', 'CANCELLED_BY_DOCTOR')
                      AND r.cancellation_type = 'DOCTOR'""",
-                (doctor_id, slot_id),
+                (doctor_id, mysql_slot_time),
             )
             all_cancelled = [
                 {
@@ -856,11 +1294,11 @@ def cancel_doctor_slot(event, doctor_id):
             try:
                 slots_table.update_item(
                     Key={"doctorId": str(doctor_id), "slotTime": slot_time},
-                    UpdateExpression="SET #status = :status, #version = #version + :one",
+                    UpdateExpression="SET #status = :status",
                     ConditionExpression="#status = :cancelling",
-                    ExpressionAttributeNames={"#status": "status", "#version": "version"},
+                    ExpressionAttributeNames={"#status": "status"},
                     ExpressionAttributeValues={
-                        ":status": original_status, ":cancelling": "CANCELLING", ":one": 1,
+                        ":status": original_status, ":cancelling": "CANCELLING",
                     },
                 )
             except Exception:
@@ -874,24 +1312,24 @@ def cancel_doctor_slot(event, doctor_id):
         if already_finalized:
             slots_table.update_item(
                 Key={"doctorId": str(doctor_id), "slotTime": slot_time},
-                UpdateExpression="SET #booked = :zero, #version = #version + :one",
+                UpdateExpression="SET #booked = :zero, heldCount = :zero",
                 ConditionExpression="#status = :cancelled",
                 ExpressionAttributeNames={
-                    "#status": "status", "#booked": "bookedCount", "#version": "version",
+                    "#status": "status", "#booked": "bookedCount",
                 },
-                ExpressionAttributeValues={":cancelled": "CANCELLED", ":zero": 0, ":one": 1},
+                ExpressionAttributeValues={":cancelled": "SLOT_CANCELLED_BY_DOCTOR", ":zero": 0},
             )
         else:
             slots_table.update_item(
                 Key={"doctorId": str(doctor_id), "slotTime": slot_time},
-                UpdateExpression="SET #status = :cancelled, #booked = :zero, #version = #version + :one",
+                UpdateExpression="SET #status = :cancelled, #booked = :zero, heldCount = :zero",
                 ConditionExpression="#status = :cancelling",
                 ExpressionAttributeNames={
-                    "#status": "status", "#booked": "bookedCount", "#version": "version",
+                    "#status": "status", "#booked": "bookedCount",
                 },
                 ExpressionAttributeValues={
-                    ":cancelled": "CANCELLED", ":cancelling": "CANCELLING",
-                    ":zero": 0, ":one": 1,
+                    ":cancelled": "SLOT_CANCELLED_BY_DOCTOR", ":cancelling": "CANCELLING",
+                    ":zero": 0,
                 },
             )
     except Exception:
@@ -901,6 +1339,16 @@ def cancel_doctor_slot(event, doctor_id):
         )
         raise ApiError(503, "Appointments were cancelled, but the slot is not finalized. Retry this request.")
 
+    # A doctor-cancelled slot can never be offered again. Remove all active
+    # waitlist entries and invalidate any outstanding hold offers for this slot.
+    try:
+        from lambdas.waitlist import waitlist as waitlist_service
+        waitlist_cleanup = waitlist_service.cancel_for_doctor_slot(
+            slot_id, reason="BLACKOUT" if reason == "BLACKOUT" else "SLOT_CANCELLED")
+    except Exception:
+        logger.exception("Could not clean waitlist for doctor-cancelled slot slot_id=%s", slot_id)
+        raise ApiError(503, "Appointments were cancelled, but the waitlist could not be cleared. Retry this request.")
+
     newly_cancelled_ids = set(newly_cancelled)
     for item in all_cancelled:
         detail = {
@@ -908,31 +1356,108 @@ def cancel_doctor_slot(event, doctor_id):
             "doctor_id": doctor_id,
             "slot_id": slot_id,
             "slot_time": slot_time,
-            "status": "CANCELLED",
+            "status": "CANCELLED_BY_DOCTOR",
             "cancellation_type": "DOCTOR",
             "refund_percentage": "100",
+            "deduction_percentage": "0",
             "refund_tier": "DOCTOR_FULL",
         }
+        if reason:
+            detail["reason"] = reason
         if item["appointment_id"] in newly_cancelled_ids:
             emit_metric("CancellationsByTier", 1, {
                 "Tier": "DOCTOR_FULL", "CancellationType": "DOCTOR",
             })
+            emit_metric(
+                "RefundAmountTotal", float(Decimal(str(item.get("refund_amount", "0.00")))),
+                {"Currency": "INR"}, unit="None",
+            )
         publish_event("AppointmentCancelled", detail)
 
-    publish_event("SlotSeatFreed", {
-        "slot_id": slot_id,
-        "doctor_id": doctor_id,
-        "slot_time": slot_time,
-        "freed_seats": len(all_cancelled),
-        "reason": "DOCTOR_SLOT_CANCELLATION",
-    })
+    # Deliberately do not publish SlotSeatFreed: this slot is permanently
+    # unavailable, so normal waitlist promotion must not run.
     return {
         "message": "Doctor slot cancelled successfully",
         "slot_id": slot_id,
         "cancelled_appointments": len(all_cancelled),
         "appointments": all_cancelled,
         "already_cancelled": already_finalized,
+        "waitlist_cleanup": waitlist_cleanup,
     }
+
+
+
+def mark_appointment_outcome(appointment_id, doctor_id, outcome):
+    """Allow the treating doctor to record COMPLETED or NO_SHOW without seat release."""
+    outcome = str(outcome or "").strip().upper()
+    if outcome not in {"COMPLETED", "NO_SHOW"}:
+        raise ApiError(400, "outcome must be COMPLETED or NO_SHOW")
+
+    connection = connect_db()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """SELECT appointment_id, patient_id, doctor_id, start_at_ist, end_at_ist, status
+                   FROM appointments
+                   WHERE appointment_id = %s AND doctor_id = %s
+                   FOR UPDATE""",
+                (appointment_id, doctor_id),
+            )
+            row = cursor.fetchone()
+            if not row:
+                raise ApiError(404, "Appointment was not found")
+
+            current_status = str(row.get("status") or "").upper()
+            if current_status != "CONFIRMED":
+                raise ApiError(
+                    409,
+                    f"Cannot mark this appointment as {outcome.lower().replace('_', ' ')} because its status is {current_status}",
+                )
+
+            now_ist = datetime.now(IST).replace(tzinfo=None)
+            start_at = row.get("start_at_ist")
+            if isinstance(start_at, str):
+                start_at = datetime.fromisoformat(start_at.replace("Z", "+00:00"))
+                if start_at.tzinfo is not None:
+                    start_at = start_at.astimezone(IST).replace(tzinfo=None)
+            if not start_at or start_at > now_ist:
+                raise ApiError(409, "Appointment outcome can only be recorded once the appointment start time has arrived")
+
+            cursor.execute(
+                """UPDATE appointments
+                   SET status = %s, outcome_at_ist = %s
+                   WHERE appointment_id = %s AND doctor_id = %s AND status = 'CONFIRMED'""",
+                (outcome, now_ist, appointment_id, doctor_id),
+            )
+            if cursor.rowcount != 1:
+                connection.rollback()
+                raise ApiError(409, "Appointment status changed. Refresh and try again.")
+
+        connection.commit()
+        # Publish only after the RDS status transition is committed. Notification
+        # delivery is asynchronous and cannot roll back the clinical outcome.
+        publish_event(
+            "AppointmentCompleted" if outcome == "COMPLETED" else "AppointmentNoShow",
+            {
+                "appointment_id": int(appointment_id),
+                "patient_id": int(row["patient_id"]) if row.get("patient_id") is not None else None,
+                "doctor_id": int(doctor_id),
+                "start_at_ist": row["start_at_ist"].isoformat() if hasattr(row["start_at_ist"], "isoformat") else str(row["start_at_ist"]),
+                "end_at_ist": row["end_at_ist"].isoformat() if hasattr(row["end_at_ist"], "isoformat") else str(row["end_at_ist"]),
+                "status": outcome,
+                "outcome_at_ist": now_ist.isoformat(timespec="seconds"),
+            },
+        )
+        return {
+            "appointment_id": appointment_id,
+            "status": outcome,
+            "outcome_at_ist": now_ist.isoformat(timespec="seconds"),
+        }
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
 
 
 def list_appointments(caller_id, role):
@@ -949,14 +1474,23 @@ def list_appointments(caller_id, role):
             cursor.execute(
                 f"""SELECT a.appointment_id, a.patient_id, a.doctor_id,
                            a.hospital_id, a.consultation_type_id, a.slot_id,
-                           a.start_at_ist, a.end_at_ist, a.status,
-                           a.consultation_fee, a.created_at,
+                           a.start_at_ist, a.end_at_ist, a.status, a.outcome_at_ist,
+                           COALESCE(NULLIF(a.consultation_fee, 0), ct.consultation_fee) AS consultation_fee,
+                           a.reschedule_count, a.created_at,
+                           (SELECT r.cancellation_type FROM refund_ledger r
+                            WHERE r.appointment_id = a.appointment_id
+                            ORDER BY r.refund_id DESC LIMIT 1) AS cancellation_type,
                            d.first_name AS doctor_first_name,
                            d.last_name AS doctor_last_name,
+                           p.first_name AS patient_first_name,
+                           p.last_name AS patient_last_name,
+                           p.phone AS patient_phone,
+                           p.email AS patient_email,
                            h.hospital_name, h.branch_name, h.city,
                            ct.type_name AS consultation_type
                     FROM appointments a
                     JOIN doctors d ON d.doctor_id = a.doctor_id
+                    JOIN patients p ON p.patient_id = a.patient_id
                     JOIN hospitals h ON h.hospital_id = a.hospital_id
                     JOIN consultation_types ct
                       ON ct.consultation_type_id = a.consultation_type_id
@@ -968,6 +1502,75 @@ def list_appointments(caller_id, role):
             return cursor.fetchall()
     finally:
         connection.close()
+
+
+def retry_seat_release(appointment_id, caller_id, role):
+    """Re-run the DynamoDB seat release for one patient-cancelled appointment.
+
+    The RDS cancellation commits before the DynamoDB seat release, so a failed
+    release leaves the appointment CANCELLED_BY_PATIENT while the slot still
+    counts it as booked. The patient UI no longer offers Cancel for that
+    appointment, so this endpoint is the repair path.
+
+    Safe to repeat: release_cancelled_seat_once() records each released
+    appointment on the slot in the same conditional write that frees the seat,
+    so a seat is freed at most once.
+    """
+    if role not in {"patient", "doctor"}:
+        raise ApiError(403, "Only the patient or treating doctor can retry a seat release")
+
+    connection = connect_db()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """SELECT appointment_id, patient_id, doctor_id, slot_id,
+                          start_at_ist, status
+                   FROM appointments WHERE appointment_id = %s""",
+                (appointment_id,),
+            )
+            appointment = cursor.fetchone()
+    finally:
+        connection.close()
+
+    if not appointment:
+        raise ApiError(404, "Appointment was not found")
+    owner_id = appointment["patient_id"] if role == "patient" else appointment["doctor_id"]
+    if int(owner_id) != caller_id:
+        raise ApiError(404, "Appointment was not found")
+    if str(appointment["status"]).upper() != "CANCELLED_BY_PATIENT":
+        raise ApiError(409, "Only patient-cancelled appointments need a seat release retry")
+
+    doctor_id = int(appointment["doctor_id"])
+    slot_id = str(appointment["slot_id"])
+    slot_time = appointment_slot_time(appointment)
+    try:
+        released = release_cancelled_seat_once(
+            appointment_id,
+            doctor_id,
+            slot_time,
+            slot_id,
+            cancellation_type="PATIENT",
+        )
+    except ApiError:
+        raise
+    except Exception:
+        logger.exception("Seat release retry failed appointment_id=%s", appointment_id)
+        raise ApiError(503, "Slot capacity could not be updated. Retry shortly.")
+
+    if released:
+        # Wake the waitlist exactly as the original cancellation would have.
+        publish_event("SlotSeatFreed", {
+            "slot_id": slot_id,
+            "doctor_id": doctor_id,
+            "slot_time": slot_time,
+            "appointment_id": appointment_id,
+            "freed_seats": 1,
+        })
+    return {
+        "appointment_id": appointment_id,
+        "seat_released_now": released,
+        "already_released": not released,
+    }
 
 
 def appointment_detail(appointment_id, caller_id, role):
@@ -1008,19 +1611,52 @@ def appointment_detail(appointment_id, caller_id, role):
         connection.close()
 
 
-def patient_refunds(patient_id):
+def list_refunds(caller_id, role):
+    if role == "patient":
+        where, value = "a.patient_id = %s", caller_id
+    elif role == "doctor":
+        where, value = "a.doctor_id = %s", caller_id
+    else:
+        raise ApiError(403, "Only patients and doctors can view refund records")
+
     connection = connect_db()
     try:
         with connection.cursor() as cursor:
             cursor.execute(
-                """SELECT r.refund_id, r.appointment_id, r.cancellation_type,
-                          r.original_fee, r.refund_percentage, r.refund_amount, r.refund_tier,
-                          r.created_at, a.start_at_ist, a.slot_id
-                   FROM refund_ledger r
-                   JOIN appointments a ON a.appointment_id = r.appointment_id
-                   WHERE a.patient_id = %s
-                   ORDER BY r.created_at DESC, r.refund_id DESC""",
-                (patient_id,),
+                f"""SELECT r.refund_id, r.appointment_id, r.cancellation_type,
+                           COALESCE(
+                               NULLIF(r.original_fee, 0),
+                               NULLIF(a.consultation_fee, 0),
+                               ct.consultation_fee
+                           ) AS original_fee,
+                           r.refund_percentage,
+                           CASE
+                               WHEN r.refund_amount > 0 THEN r.refund_amount
+                               ELSE ROUND(
+                                   COALESCE(
+                                       NULLIF(r.original_fee, 0),
+                                       NULLIF(a.consultation_fee, 0),
+                                       ct.consultation_fee
+                                   ) * r.refund_percentage / 100,
+                                   2
+                               )
+                           END AS refund_amount,
+                           r.created_at, a.start_at_ist, a.end_at_ist, a.slot_id,
+                           a.status,
+                           p.first_name AS patient_first_name,
+                           p.last_name AS patient_last_name,
+                           p.email AS patient_email,
+                           d.first_name AS doctor_first_name,
+                           d.last_name AS doctor_last_name
+                    FROM refund_ledger r
+                    JOIN appointments a ON a.appointment_id = r.appointment_id
+                    JOIN consultation_types ct
+                      ON ct.consultation_type_id = a.consultation_type_id
+                    JOIN patients p ON p.patient_id = a.patient_id
+                    JOIN doctors d ON d.doctor_id = a.doctor_id
+                    WHERE {where}
+                    ORDER BY r.created_at DESC, r.refund_id DESC""",
+                (value,),
             )
             return cursor.fetchall()
     finally:
@@ -1054,11 +1690,9 @@ def lambda_handler(event, context):
             })
 
         if method == "GET" and path == "/appointments/refunds":
-            if role != "patient":
-                raise ApiError(403, "Only patients can view their refund ledger")
             return response(200, {
                 "message": "Refund history retrieved successfully",
-                "refunds": patient_refunds(caller_id),
+                "refunds": list_refunds(caller_id, role),
             })
 
         if method == "POST" and path == "/appointments/doctor-cancel-slot":
@@ -1080,6 +1714,18 @@ def lambda_handler(event, context):
                     "appointment": appointment_detail(appointment_id, caller_id, role),
                 })
 
+        if len(parts) == 3 and parts[0] == "appointments" and parts[2] == "retry-seat-release" and method == "POST":
+            try:
+                appointment_id = int(parts[1])
+            except ValueError:
+                raise ApiError(400, "appointment_id must be an integer")
+            if appointment_id <= 0:
+                raise ApiError(400, "appointment_id must be positive")
+            return response(200, {
+                "message": "Seat release checked",
+                "result": retry_seat_release(appointment_id, caller_id, role),
+            })
+
         if len(parts) == 3 and parts[0] == "appointments" and parts[2] == "cancel" and method == "POST":
             try:
                 appointment_id = int(parts[1])
@@ -1087,11 +1733,43 @@ def lambda_handler(event, context):
                 raise ApiError(400, "appointment_id must be an integer")
             if appointment_id <= 0:
                 raise ApiError(400, "appointment_id must be positive")
-            result = cancel_appointment(appointment_id, caller_id, role)
+            reason = None
+            if role == "doctor":
+                # Optional; a missing or unreadable body keeps the normal cancel.
+                try:
+                    reason = str(parse_body(event).get("reason") or "").upper() or None
+                except ApiError:
+                    reason = None
+                if reason not in DOCTOR_CANCEL_REASONS:
+                    reason = None
+            result = cancel_appointment(appointment_id, caller_id, role, reason=reason)
             return response(200, {
                 "message": "Appointment cancelled successfully",
                 "cancellation": result,
             })
+
+        if len(parts) == 3 and parts[0] == "appointments" and parts[2] == "outcome" and method == "POST":
+            if role != "doctor":
+                raise ApiError(403, "Only the treating doctor can record an appointment outcome")
+            try:
+                appointment_id = int(parts[1])
+            except ValueError:
+                raise ApiError(400, "appointment_id must be an integer")
+            if appointment_id <= 0:
+                raise ApiError(400, "appointment_id must be positive")
+            body = parse_body(event)
+            result = mark_appointment_outcome(appointment_id, caller_id, body.get("outcome"))
+            return response(200, {
+                "message": "Appointment outcome recorded successfully",
+                "appointment": result,
+            })
+
+        if method == "PATCH" and len(parts) == 2 and parts[0] == "appointments":
+            # Reschedule is started here (existing API route) and runs as a Step Functions saga.
+            if role != "patient":
+                raise ApiError(403, "Only patients can reschedule their appointments")
+            from lambdas.reschedule.reschedule import start_reschedule
+            return start_reschedule(event, caller_id)
 
         raise ApiError(404, "Route not found")
 

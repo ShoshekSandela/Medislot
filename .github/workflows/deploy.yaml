@@ -23,6 +23,13 @@ env:
   IAM_STACK_NAME: medislot-iam-dev
   APPLICATION_STACK_NAME: medislot-application-dev
   FRONTEND_STACK_NAME: medislot-frontend-dev
+  MESSAGING_STACK_NAME: medislot-messaging-dev
+  MONITORING_STACK_NAME: medislot-monitoring-dev
+
+  # Every CloudFormation deploy runs as this role (created by the one-time bootstrap
+  # stack in cloudformation/deployment-execution-role-stack.json). The GitHub role
+  # itself only needs permission to start deployments, so it never touches resources.
+  CFN_EXECUTION_ROLE_ARN: arn:aws:iam::781367205551:role/medislot-cloudformation-execution-role
 
 
 jobs:
@@ -59,13 +66,132 @@ jobs:
           python -m pytest tests/ frontend/tests/ -q
 
   # ==========================================================
+  # JOB 0B - PERMISSION PREFLIGHT (fails fast, touches no stacks)
+  # ==========================================================
+
+  verify-deploy-permissions:
+    name: Verify CloudFormation Execution Role Permissions
+    runs-on: ubuntu-latest
+    needs: test-lambdas
+
+    steps:
+
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Check execution role covers every MediSlot resource
+        shell: bash
+        run: bash scripts/verify-cfn-execution-role.sh
+
+  # ==========================================================
+  # JOB 1B - MESSAGING STACK (SNS, SQS, EventBridge rules)
+  # ==========================================================
+
+  deploy-messaging:
+    name: Deploy Messaging Stack
+    runs-on: ubuntu-latest
+    needs: deploy-iam
+
+    outputs:
+      notification_queue_arn: ${{ steps.outputs.outputs.notification_queue_arn }}
+      waitlist_queue_arn: ${{ steps.outputs.outputs.waitlist_queue_arn }}
+      patient_topic_arn: ${{ steps.outputs.outputs.patient_topic_arn }}
+      doctor_topic_arn: ${{ steps.outputs.outputs.doctor_topic_arn }}
+      alarms_topic_arn: ${{ steps.outputs.outputs.alarms_topic_arn }}
+
+    steps:
+
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Stage 1: update the existing alarms topic in place to remove its KMS
+      # encryption while keeping the old key resource temporarily. This avoids
+      # scheduling key deletion before the SNS topic has stopped using it.
+      - name: Disable alarm-topic KMS before retiring legacy key
+        shell: bash
+        run: |
+          set -euo pipefail
+          if aws cloudformation describe-stack-resource \
+              --stack-name "$MESSAGING_STACK_NAME" \
+              --logical-resource-id AlarmTopicKey \
+              --region "$AWS_REGION" >/dev/null 2>&1; then
+            echo "Legacy AlarmTopicKey found; disabling SNS topic encryption first."
+            aws cloudformation validate-template \
+              --template-body file://cloudformation/migrations/messaging-stack-disable-alarm-kms.yaml \
+              --region "$AWS_REGION"
+            bash scripts/deploy-cloudformation-stack.sh \
+              --template-file cloudformation/migrations/messaging-stack-disable-alarm-kms.yaml \
+              --stack-name "$MESSAGING_STACK_NAME" \
+              --region "$AWS_REGION" \
+              --parameter-overrides Environment=dev \
+              --role-arn "$CFN_EXECUTION_ROLE_ARN" \
+              --no-fail-on-empty-changeset
+          else
+            echo "No legacy AlarmTopicKey in this stack; skipping migration stage."
+          fi
+
+      - name: Validate Messaging Stack
+        run: |
+          aws cloudformation validate-template \
+            --template-body file://cloudformation/messaging-stack.yaml \
+            --region "$AWS_REGION"
+
+      - name: Deploy Messaging Stack
+        run: |
+          bash scripts/deploy-cloudformation-stack.sh \
+            --template-file cloudformation/messaging-stack.yaml \
+            --stack-name "$MESSAGING_STACK_NAME" \
+            --region "$AWS_REGION" \
+            --parameter-overrides Environment=dev \
+            --role-arn "$CFN_EXECUTION_ROLE_ARN" \
+            --no-fail-on-empty-changeset
+
+      - name: Get Messaging Outputs
+        id: outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          MSG=$(aws cloudformation describe-stacks \
+            --stack-name "$MESSAGING_STACK_NAME" \
+            --region "$AWS_REGION" \
+            --query 'Stacks[0].Outputs' \
+            --output json)
+
+          output() {
+            printf '%s' "$MSG" | jq -er --arg key "$1" \
+              '.[] | select(.OutputKey == $key) | .OutputValue'
+          }
+
+          echo "notification_queue_arn=$(output NotificationQueueArn)" >> "$GITHUB_OUTPUT"
+          echo "waitlist_queue_arn=$(output WaitlistQueueArn)" >> "$GITHUB_OUTPUT"
+          echo "patient_topic_arn=$(output PatientTopicArn)" >> "$GITHUB_OUTPUT"
+          echo "doctor_topic_arn=$(output DoctorTopicArn)" >> "$GITHUB_OUTPUT"
+          echo "alarms_topic_arn=$(output AlarmsTopicArn)" >> "$GITHUB_OUTPUT"
+
+
+  # ==========================================================
   # JOB 1 - NETWORK STACK
   # ==========================================================
 
   deploy-network:
     name: Deploy Network Stack
     runs-on: ubuntu-latest
-    needs: test-lambdas
+    needs:
+      - test-lambdas
+      - verify-deploy-permissions
 
     outputs:
       vpc_id: ${{ steps.outputs.outputs.vpc_id }}
@@ -105,11 +231,12 @@ jobs:
 
       - name: Deploy Network Stack
         run: |
-          aws cloudformation deploy \
+          bash scripts/deploy-cloudformation-stack.sh \
             --template-file cloudformation/network-stack.yaml \
             --stack-name "$NETWORK_STACK_NAME" \
             --region "$AWS_REGION" \
             --parameter-overrides Environment=dev \
+            --role-arn "$CFN_EXECUTION_ROLE_ARN" \
             --no-fail-on-empty-changeset
 
       - name: Get Network Outputs
@@ -172,7 +299,7 @@ jobs:
 
       - name: Deploy Data Stack
         run: |
-          aws cloudformation deploy \
+          bash scripts/deploy-cloudformation-stack.sh \
             --template-file cloudformation/data-stack.yaml \
             --stack-name "$DATA_STACK_NAME" \
             --region "$AWS_REGION" \
@@ -181,6 +308,7 @@ jobs:
               VpcId="${{ needs.deploy-network.outputs.vpc_id }}" \
               PrivateDatabaseSubnetIds="${{ needs.deploy-network.outputs.private_subnet_a_id }},${{ needs.deploy-network.outputs.private_subnet_b_id }}" \
               ApplicationSecurityGroupId="${{ needs.deploy-network.outputs.lambda_security_group_id }}" \
+            --role-arn "$CFN_EXECUTION_ROLE_ARN" \
             --no-fail-on-empty-changeset
 
       - name: Get Data Outputs
@@ -225,6 +353,14 @@ jobs:
       patient_lambda_role_arn: ${{ steps.outputs.outputs.patient_lambda_role_arn }}
       slot_materializer_lambda_role_arn: ${{ steps.outputs.outputs.slot_materializer_lambda_role_arn }}
       appointment_lambda_role_arn: ${{ steps.outputs.outputs.appointment_lambda_role_arn }}
+      reschedule_lambda_role_arn: ${{ steps.outputs.outputs.reschedule_lambda_role_arn }}
+      waitlist_lambda_role_arn: ${{ steps.outputs.outputs.waitlist_lambda_role_arn }}
+      hold_offers_lambda_role_arn: ${{ steps.outputs.outputs.hold_offers_lambda_role_arn }}
+      notification_lambda_role_arn: ${{ steps.outputs.outputs.notification_lambda_role_arn }}
+      reminder_lambda_role_arn: ${{ steps.outputs.outputs.reminder_lambda_role_arn }}
+      no_show_lambda_role_arn: ${{ steps.outputs.outputs.no_show_lambda_role_arn }}
+      reschedule_state_machine_role_arn: ${{ steps.outputs.outputs.reschedule_state_machine_role_arn }}
+      scheduler_role_arn: ${{ steps.outputs.outputs.scheduler_role_arn }}
 
     steps:
 
@@ -245,7 +381,7 @@ jobs:
 
       - name: Deploy IAM Stack
         run: |
-          aws cloudformation deploy \
+          bash scripts/deploy-cloudformation-stack.sh \
             --template-file cloudformation/iam-stack.yaml \
             --stack-name "$IAM_STACK_NAME" \
             --region "$AWS_REGION" \
@@ -253,6 +389,7 @@ jobs:
               Environment=dev \
               ProfilePhotosBucketArn="${{ needs.deploy-data.outputs.application_files_bucket_arn }}" \
             --capabilities CAPABILITY_NAMED_IAM \
+            --role-arn "$CFN_EXECUTION_ROLE_ARN" \
             --no-fail-on-empty-changeset
 
       - name: Get IAM Outputs
@@ -278,6 +415,14 @@ jobs:
           echo "patient_lambda_role_arn=$(output PatientLambdaRoleArn)" >> "$GITHUB_OUTPUT"
           echo "slot_materializer_lambda_role_arn=$(output SlotMaterializerLambdaRoleArn)" >> "$GITHUB_OUTPUT"
           echo "appointment_lambda_role_arn=$(output AppointmentLambdaRoleArn)" >> "$GITHUB_OUTPUT"
+          echo "reschedule_lambda_role_arn=$(output RescheduleLambdaRoleArn)" >> "$GITHUB_OUTPUT"
+          echo "waitlist_lambda_role_arn=$(output WaitlistLambdaRoleArn)" >> "$GITHUB_OUTPUT"
+          echo "hold_offers_lambda_role_arn=$(output HoldOffersLambdaRoleArn)" >> "$GITHUB_OUTPUT"
+          echo "notification_lambda_role_arn=$(output NotificationLambdaRoleArn)" >> "$GITHUB_OUTPUT"
+          echo "reminder_lambda_role_arn=$(output ReminderLambdaRoleArn)" >> "$GITHUB_OUTPUT"
+          echo "no_show_lambda_role_arn=$(output NoShowLambdaRoleArn)" >> "$GITHUB_OUTPUT"
+          echo "reschedule_state_machine_role_arn=$(output RescheduleStateMachineRoleArn)" >> "$GITHUB_OUTPUT"
+          echo "scheduler_role_arn=$(output SchedulerRoleArn)" >> "$GITHUB_OUTPUT"
 
 
   # ==========================================================
@@ -292,6 +437,7 @@ jobs:
       - deploy-network
       - deploy-data
       - deploy-iam
+      - deploy-messaging
 
     steps:
 
@@ -347,6 +493,7 @@ jobs:
 
           # Copy Lambda source code
           cp -r lambdas "$PACKAGE_DIR/"
+          find "$PACKAGE_DIR" -name "__pycache__" -type d -prune -exec rm -rf {} +
 
           # Copy database schema
           if [ ! -f "database/schema.sql" ]; then
@@ -416,7 +563,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          aws cloudformation deploy \
+          bash scripts/deploy-cloudformation-stack.sh \
             --template-file cloudformation/application-stack.yaml \
             --stack-name "$APPLICATION_STACK_NAME" \
             --region "$AWS_REGION" \
@@ -440,7 +587,24 @@ jobs:
               IdempotencyTableName="${{ needs.deploy-data.outputs.idempotency_table }}" \
               SlotsTableName="${{ needs.deploy-data.outputs.slots_table }}" \
               ProfilePhotosBucketName="${{ needs.deploy-data.outputs.application_files_bucket }}" \
+              RescheduleLambdaRoleArn="${{ needs.deploy-iam.outputs.reschedule_lambda_role_arn }}" \
+              WaitlistLambdaRoleArn="${{ needs.deploy-iam.outputs.waitlist_lambda_role_arn }}" \
+              HoldOffersLambdaRoleArn="${{ needs.deploy-iam.outputs.hold_offers_lambda_role_arn }}" \
+              NotificationLambdaRoleArn="${{ needs.deploy-iam.outputs.notification_lambda_role_arn }}" \
+              ReminderLambdaRoleArn="${{ needs.deploy-iam.outputs.reminder_lambda_role_arn }}" \
+              NoShowLambdaRoleArn="${{ needs.deploy-iam.outputs.no_show_lambda_role_arn }}" \
+              RescheduleStateMachineRoleArn="${{ needs.deploy-iam.outputs.reschedule_state_machine_role_arn }}" \
+              SchedulerRoleArn="${{ needs.deploy-iam.outputs.scheduler_role_arn }}" \
+              NotificationQueueArn="${{ needs.deploy-messaging.outputs.notification_queue_arn }}" \
+              WaitlistQueueArn="${{ needs.deploy-messaging.outputs.waitlist_queue_arn }}" \
+              PatientTopicArn="${{ needs.deploy-messaging.outputs.patient_topic_arn }}" \
+              DoctorTopicArn="${{ needs.deploy-messaging.outputs.doctor_topic_arn }}" \
+              AlarmTopicArn="${{ needs.deploy-messaging.outputs.alarms_topic_arn }}" \
+              WaitlistTableName=medislot-dev-waitlist \
+              HoldOffersTableName=medislot-dev-hold-offers \
+              NotificationLogTableName=medislot-dev-notification-log \
             --capabilities CAPABILITY_NAMED_IAM \
+            --role-arn "$CFN_EXECUTION_ROLE_ARN" \
             --no-fail-on-empty-changeset
   # ==========================================================
   # JOB 5 - FRONTEND STACK
@@ -536,7 +700,7 @@ jobs:
       - name: Deploy Frontend CloudFormation Stack
         run: |
           set -euo pipefail
-          aws cloudformation deploy \
+          bash scripts/deploy-cloudformation-stack.sh \
             --template-file cloudformation/frontend-stack.yaml \
             --stack-name "$FRONTEND_STACK_NAME" \
             --region "$AWS_REGION" \
@@ -546,6 +710,7 @@ jobs:
               FrontendCodeBucket="${{ needs.deploy-data.outputs.application_files_bucket }}" \
               FrontendCodeKey="${{ steps.frontend-package.outputs.zip_key }}" \
             --capabilities CAPABILITY_NAMED_IAM \
+            --role-arn "$CFN_EXECUTION_ROLE_ARN" \
             --no-fail-on-empty-changeset
 
       - name: Get Frontend Stack Outputs
@@ -618,3 +783,53 @@ jobs:
         run: |
           echo "### MediSlot Frontend Deployed" >> "$GITHUB_STEP_SUMMARY"
           echo "Dashboard: ${{ steps.frontend-outputs.outputs.dashboard_url }}" >> "$GITHUB_STEP_SUMMARY"
+
+
+  # ==========================================================
+  # JOB 6 - MONITORING STACK (dashboard and alarms)
+  # ==========================================================
+
+  deploy-monitoring:
+    name: Deploy Monitoring Stack
+    runs-on: ubuntu-latest
+
+    needs:
+      - deploy-data
+      - deploy-messaging
+      - deploy-application
+      - deploy-frontend
+
+    steps:
+
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Recover Failed Monitoring Stack
+        shell: bash
+        run: bash scripts/recover-failed-stack.sh "$MONITORING_STACK_NAME"
+
+      - name: Validate Monitoring Stack
+        run: |
+          aws cloudformation validate-template \
+            --template-body file://cloudformation/monitoring-stack.yaml \
+            --region "$AWS_REGION"
+
+      - name: Deploy Monitoring Stack
+        run: |
+          bash scripts/deploy-cloudformation-stack.sh \
+            --template-file cloudformation/monitoring-stack.yaml \
+            --stack-name "$MONITORING_STACK_NAME" \
+            --region "$AWS_REGION" \
+            --parameter-overrides \
+              Environment=dev \
+              AlarmTopicArn="${{ needs.deploy-messaging.outputs.alarms_topic_arn }}" \
+              DatabaseInstanceIdentifier=medislot-dev-mysql \
+              AlarmNotificationEmail="${{ secrets.ALARM_NOTIFICATION_EMAIL }}" \
+            --role-arn "$CFN_EXECUTION_ROLE_ARN" \
+            --no-fail-on-empty-changeset

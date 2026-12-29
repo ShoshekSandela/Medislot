@@ -8,7 +8,8 @@
       <a href="#overview" data-patient-nav="overview" class="{{ 'active' if active_page == 'overview' else '' }}">⌂ <span>Overview</span></a>
       <a href="#profile" data-patient-nav="profile" class="{{ 'active' if active_page == 'profile' else '' }}">◉ <span>My profile</span></a>
       <a href="#find-doctors" data-patient-nav="find-doctors" class="{{ 'active' if active_page in ['find-doctors', 'doctor-detail'] else '' }}">⌕ <span>Find doctors</span></a>
-      <a href="{{ url_for('patient.booking_history') }}" data-patient-nav="booking-history" class="{{ 'active' if active_page == 'booking-history' else '' }}">▤ <span>My Booking History</span></a>
+      <a href="{{ url_for('patient.booking_history') }}#booking-history" data-patient-nav="booking-history" class="{{ 'active' if active_page in ['booking-history', 'reschedule'] else '' }}">▤ <span>My Booking History</span></a>
+      <a href="{{ url_for('patient.waitlists') }}#waitlists" data-patient-nav="waitlists" class="{{ 'active' if active_page == 'waitlists' else '' }}">◷ <span>Waitlist</span></a>
     </nav>
     <div class="sidebar-bottom">
       <div class="secure-note">⌑ <span>Your account is private<br><small>Protected patient access</small></span></div>
@@ -38,11 +39,57 @@
           <div><span class="eyebrow">PATIENT</span><h1>Welcome, {{ session.get('patient_name', 'Patient') }}</h1><p>Manage your details and find the right doctor for your care.</p></div>
           <a class="btn primary" href="#find-doctors">Find a doctor <span>→</span></a>
         </div>
+        {% set oc = overview_cards %}
+        {% if oc and (oc.limits or oc.refunds or oc.attendance) %}
+        <div class="stat-grid patient-metric-grid">
+          {% if oc.limits %}<article class="panel stat-card"><span>Active bookings</span><strong>{{ oc.limits.active }} of {{ oc.limits.max_active }}</strong><small class="{{ 'metric-warn' if oc.limits.at_limit else '' }}">{{ 'Limit reached' if oc.limits.at_limit else 'Upcoming appointments' }}</small></article>{% endif %}
+          {% if oc.attendance %}<article class="panel stat-card"><span>Completed</span><strong>{{ oc.attendance.attended }}</strong><small>Visits attended</small></article>
+          <article class="panel stat-card"><span>Missed</span><strong>{{ oc.attendance.missed }}</strong><small>No-shows</small></article>{% endif %}
+          {% if oc.refunds %}<article class="panel stat-card"><span>Refunds received</span><strong>{{ oc.refunds.total }}</strong><small>{{ oc.refunds.count }} cancellation{{ '' if oc.refunds.count == 1 else 's' }}</small></article>{% endif %}
+        </div>
+        <div class="dashboard-grid patient-metric-cards">
+          <section class="panel">
+            <h2>Next appointment</h2>
+            {% if oc.next_appointment %}{% set na = oc.next_appointment %}
+              <p class="metric-strong">{{ na.doctor }} · {{ na.relative }}</p>
+              <p class="muted metric-line">{{ na.when }}</p>
+              {% if na.hospital %}<p class="muted metric-line">{{ na.hospital }}</p>{% endif %}
+              <p class="muted metric-line">Rescheduled {{ na.reschedules_used }} of {{ na.max_reschedules }}{% if na.can_reschedule %} · can change until {{ na.change_until }}{% endif %}</p>
+              <div class="metric-actions">{% if na.can_reschedule %}<a class="btn secondary small-btn" href="{{ url_for('patient.reschedule_form', appointment_id=na.appointment_id) }}">Reschedule</a>{% endif %}<a class="btn secondary small-btn" href="{{ url_for('patient.booking_history') }}">View bookings</a></div>
+            {% else %}
+              <p class="muted">You have no upcoming appointments.</p>
+              <div class="metric-actions"><a class="btn secondary small-btn" href="#find-doctors">Find a doctor</a></div>
+            {% endif %}
+          </section>
+          {% if oc.waitlist %}<section class="panel">
+            <h2>Waitlist</h2>
+            {% for offer in oc.waitlist.offers %}
+              <div class="metric-offer"><strong>A seat is held for you · {{ offer.minutes_left }} min left</strong><small>{{ offer.slot_time }} IST</small></div>
+            {% endfor %}
+            {% if oc.waitlist.waiting %}<p class="muted metric-line">Waiting for {{ oc.waitlist.waiting }} slot{{ '' if oc.waitlist.waiting == 1 else 's' }}{% if oc.waitlist.best_position %} · best position {{ oc.waitlist.best_position }}{% endif %}</p>{% endif %}
+            {% if not oc.waitlist.offers and not oc.waitlist.waiting %}<p class="muted">You aren't on any waitlist. When a slot is full, you can join its waitlist.</p>{% endif %}
+            <div class="metric-actions"><a class="btn secondary small-btn" href="{{ url_for('patient.waitlists') }}">{{ 'Review offer' if oc.waitlist.offers else 'Open waitlist' }}</a></div>
+          </section>{% endif %}
+          {% if oc.attendance %}<section class="panel">
+            <h2>Attendance</h2>
+            <p class="muted metric-line">{{ oc.attendance.attended }} attended, {{ oc.attendance.missed }} missed of your last {{ oc.attendance.visits }} visit{{ '' if oc.attendance.visits == 1 else 's' }}</p>
+            <div class="metric-bar" role="img" aria-label="{{ oc.attendance.attended_percent }}% of visits attended"><span style="width:{{ oc.attendance.attended_percent }}%"></span></div>
+            <p class="muted metric-line">If you can't make it, cancel early to get a bigger refund.</p>
+          </section>{% endif %}
+          {% if oc.limits %}<section class="panel">
+            <h2>Booking limits</h2>
+            <p class="muted metric-line">Active bookings: {{ oc.limits.active }} of {{ oc.limits.max_active }}</p>
+            {% if oc.limits.weekly %}<p class="muted metric-line">{{ oc.limits.weekly.doctor }}, week of {{ oc.limits.weekly.week_of }}: {{ oc.limits.weekly.used }} of {{ oc.limits.weekly.limit }}</p>{% endif %}
+            <p class="muted metric-line">{{ 'Complete or cancel an appointment to book another.' if oc.limits.at_limit else 'You can book ' ~ (oc.limits.max_active - oc.limits.active) ~ ' more.' }}</p>
+          </section>{% endif %}
+        </div>
+        {% else %}
         <div class="stat-grid patient-stat-grid">
           <article class="panel stat-card"><span>My account</span><strong>Active</strong><small>Your patient profile is ready</small></article>
           <article class="panel stat-card"><span>Doctor discovery</span><strong>Explore</strong><small>Search by name, hospital, speciality or city</small></article>
           <article class="panel stat-card"><span>Consultation slots</span><strong>Browse</strong><small>Check availability before booking</small></article>
         </div>
+        {% endif %}
         <div class="panel patient-welcome-panel">
           <h2>Welcome to your patient workspace</h2>
           <p class="muted">Use the menu to update your profile, find doctors, check available consultation slots, and review your appointments.</p>
@@ -120,7 +167,7 @@
           <h3>Consultation types and fees</h3>
           <div class="patient-type-grid">{% for item in selected_doctor.consultation_types or [] %}<article class="slot-card"><strong>{{ item.type_name }}</strong><p>{{ item.duration_minutes }} minutes</p><span>₹{{ item.consultation_fee }}</span></article>{% else %}<p class="muted">No active consultation types listed.</p>{% endfor %}</div>
           <h3 class="patient-section-title">Available consultation slots</h3>
-          <form method="get" action="{{ url_for('patient.doctor_detail', doctor_id=selected_doctor.doctor_id) }}" class="field-row patient-date-filter"><label>From<input type="date" name="start_date" value="{{ request.args.get('start_date', availability.start_date if availability else '') }}" required></label><label>To<input type="date" name="end_date" value="{{ request.args.get('end_date', availability.end_date if availability else '') }}" required></label><div><button class="btn secondary" type="submit">Refresh slots</button></div></form>
+          <form method="get" action="{{ url_for('patient.doctor_detail', doctor_id=selected_doctor.doctor_id) }}" class="field-row patient-date-filter"><label>Date<input type="date" name="date" value="{{ selected_date or today }}" min="{{ today }}" required></label><div><button class="btn secondary" type="submit">Show slots</button></div></form>
           {% if display_slots %}
           <div class="patient-slot-toolbar">
             <p class="muted">Times are shown in Indian Standard Time (IST). Slot duration follows the consultation type.</p>
@@ -135,26 +182,71 @@
           </div>
           <div class="patient-slot-grid" id="patient-slot-grid">
             {% for slot in display_slots %}
-            <article class="slot-card patient-slot-card" data-consultation-type="{{ slot.consultationTypeId }}">
+            {% set slot_status = slot.status|default('AVAILABLE')|upper %}
+            {% if slot_status in ['AVAILABLE', 'OPEN'] %}
+              {% set status_label = 'Open' %}
+              {% set status_class = 'good' %}
+            {% elif slot_status == 'PARTIALLY_BOOKED' %}
+              {% set status_label = 'Partially booked' %}
+              {% set status_class = 'warning' %}
+            {% elif slot_status in ['FULL', 'FULL_BOOKED', 'FULLY_BOOKED', 'BOOKED'] %}
+              {% set status_label = 'Fully booked' %}
+              {% set status_class = 'full' %}
+            {% elif slot_status == 'BLACKOUT' %}
+              {% set status_label = 'Blackout' %}
+              {% set status_class = 'muted-pill' %}
+            {% else %}
+              {% set status_label = 'Unavailable' %}
+              {% set status_class = 'muted-pill' %}
+            {% endif %}
+            <article class="slot-card patient-slot-card patient-slot-{{ status_class }}" data-consultation-type="{{ slot.consultationTypeId }}">
               <div class="patient-slot-heading">
                 <div class="patient-slot-time">
                   <strong>{{ slot.display_time }}</strong>
                   <span>{{ slot.display_date }} · IST</span>
                 </div>
-                <span class="status-pill good">Available</span>
+{% if slot.booked_by_me %}<span class="status-pill good">Your booking</span>{% else %}<span class="status-pill {{ status_class }}">{{ status_label }}</span>{% endif %}
               </div>
               <div class="patient-slot-details">
                 <span><strong>Type:</strong> {{ slot.consultation_type_name }}</span>
                 {% if slot.duration_minutes %}<span><strong>Duration:</strong> {{ slot.duration_minutes }} minutes</span>{% endif %}
                 <span><strong>Fee:</strong> ₹{{ slot.consultationFee }}</span>
-                <span><strong>Seats:</strong> {{ slot.freeSeats }} available</span>
+                <span><strong>Seats:</strong> {{ slot.freeSeats|default(0)|int }} available of {{ slot.capacity|default(1)|int }}</span>
               </div>
+{% if slot.booked_by_me %}
+              <p class="muted">You have booked this slot. To join its waitlist instead, cancel your appointment first.</p>
+              <a class="btn secondary" href="{{ url_for('patient.booking_history') }}#booking-history">View my booking</a>
+              {% elif slot.canBook and slot.freeSeats|int > 0 and slot.slotId and slot.slotTime and slot_status in ['AVAILABLE', 'OPEN', 'PARTIALLY_BOOKED'] %}
+              <form method="post" action="{{ url_for('patient.book_slot') }}" class="patient-book-slot-form" onsubmit="return confirm('Book this consultation slot?');">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="doctor_id" value="{{ selected_doctor.doctor_id }}">
+                <input type="hidden" name="slot_id" value="{{ slot.slotId }}">
+                <input type="hidden" name="slot_time" value="{{ slot.slotTime }}">
+                <input type="hidden" name="date" value="{{ selected_date }}">
+                <input type="hidden" name="idempotency_key" value="{{ slot.idempotency_key }}">
+                <button class="btn primary" type="submit">Book this slot</button>
+              </form>
+              {% elif slot.waitlisted_by_me %}
+              <p class="muted">You are on the waitlist for this slot. We will email you if a seat becomes available.</p>
+              <a class="btn secondary" href="{{ url_for('patient.waitlists') }}#waitlists">View my waitlist</a>
+              {% elif (slot.force_waitlist or slot_status in ['FULL', 'FULL_BOOKED', 'FULLY_BOOKED', 'BOOKED', 'SLOT_FULL', 'SOLD_OUT', 'FULL_CAPACITY']) and slot.slotId and slot.slotTime %}
+              <p class="muted">{% if slot.force_waitlist %}The last seat was taken before your booking completed. Join the waitlist to receive a 15-minute exclusive offer if a seat opens.{% else %}This slot is full. Join the waitlist to receive a 15-minute exclusive offer if a seat opens.{% endif %}</p>
+              <form method="post" action="{{ url_for('patient.join_waitlist') }}" class="patient-book-slot-form">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="doctor_id" value="{{ selected_doctor.doctor_id }}">
+                <input type="hidden" name="slot_id" value="{{ slot.slotId }}">
+                <input type="hidden" name="date" value="{{ selected_date }}">
+                <button class="btn secondary" type="submit">Join waitlist</button>
+              </form>
+              {% else %}
+              <p class="muted">{% if slot_status == 'BLACKOUT' %}The doctor is unavailable during this time.{% else %}Booking is unavailable for this slot.{% endif %}</p>
+              {% endif %}
             </article>
             {% endfor %}
           </div>
           <p class="muted patient-no-filter-results" id="patient-slot-no-results" hidden>No slots are available for this consultation type.</p>
           {% else %}
-          <div class="empty-state compact-empty"><div class="empty-icon">◷</div><h3>No available slots</h3><p>There are no free slots in this date range. Try another date range.</p></div>
+          <div class="empty-state compact-empty"><div class="empty-icon">◷</div><h3>No slots generated</h3><p>There are no generated consultation slots for this date. Try another date.</p></div>
           {% endif %}
           <div class="patient-back-link"><a class="btn secondary small-btn" href="#find-doctors">← Back to doctor search</a></div>
         </section>
@@ -167,13 +259,56 @@
           {% if bookings is none %}
           <div class="empty-state"><div class="empty-icon">!</div><h3>Booking history could not be loaded</h3><p>Please try again. If the issue continues, contact support.</p><a class="btn secondary" href="{{ url_for('patient.booking_history') }}#booking-history">Try again</a></div>
           {% elif bookings %}
+          <nav class="patient-booking-filter-nav" aria-label="Filter booking history" role="group">
+            <button type="button" data-booking-filter="upcoming" aria-pressed="false">Upcoming <span class="filter-count" data-booking-filter-count="upcoming">0</span></button>
+            <button type="button" class="active" data-booking-filter="all" aria-pressed="true">All <span class="filter-count" data-booking-filter-count="all">0</span></button>
+            <button type="button" data-booking-filter="completed" aria-pressed="false">Completed <span class="filter-count" data-booking-filter-count="completed">0</span></button>
+            <button type="button" data-booking-filter="no_show" aria-pressed="false">No Show <span class="filter-count" data-booking-filter-count="no_show">0</span></button>
+            <button type="button" data-booking-filter="cancelled" aria-pressed="false">Cancelled <span class="filter-count" data-booking-filter-count="cancelled">0</span></button>
+          </nav>
+          <p class="muted patient-booking-filter-empty" data-booking-filter-empty hidden>No appointments match this filter.</p>
           <div class="patient-booking-list">
             {% for booking in bookings %}
-            <article class="panel patient-booking-card">
+            {% set status = (booking.status|string|upper) or 'STATUS UNAVAILABLE' %}
+            {% set booking_date = (booking.start_at_ist|string|replace('T',' '))[:10] %}
+            {% set is_cancelled = status in ['CANCELLED', 'CANCELLED_BY_PATIENT', 'CANCELLED_BY_DOCTOR'] %}
+            <article class="panel patient-booking-card" data-booking-card data-booking-date="{{ booking_date }}" data-booking-status="{{ 'cancelled' if is_cancelled else 'completed' if status == 'COMPLETED' else 'no_show' if status == 'NO_SHOW' else 'confirmed' if status in ['BOOKED', 'CONFIRMED'] else 'other' }}">
               <div class="patient-doctor-avatar">{% if booking.profile_photo_display_url %}<img class="patient-doctor-photo" src="{{ booking.profile_photo_display_url }}" alt="Dr. {{ booking.doctor_first_name }}" onerror="this.hidden=true;this.nextElementSibling.hidden=false">{% endif %}<div class="avatar large patient-photo-fallback" {% if booking.profile_photo_display_url %}hidden{% endif %}>{{ (booking.doctor_first_name or 'D')[0]|upper }}</div></div>
-              <div class="patient-booking-info"><h3>Dr. {{ booking.doctor_first_name }} {{ booking.doctor_last_name or '' }}</h3><p>{{ booking.specialisations or 'Specialisation not listed' }}</p><p><strong>Hospital:</strong> {{ booking.hospital_name }}{% if booking.branch_name %} – {{ booking.branch_name }}{% endif %}, {{ booking.city }}</p><p><strong>Appointment:</strong> {{ booking.start_at_ist }} – {{ booking.end_at_ist }} IST</p><p><strong>Consultation:</strong> {{ booking.consultation_type }} · {{ booking.duration_minutes }} minutes</p><small>Booking reference: {{ booking.appointment_id }}{% if booking.slot_id %} · Slot: {{ booking.slot_id }}{% endif %}</small></div>
-              {% set status = booking.status|upper %}
-              <span class="status-pill {{ 'good' if status == 'BOOKED' else 'warning' if status == 'RESCHEDULED' else 'muted-pill' }}">{{ status|replace('_', ' ')|title }}</span>
+              <div class="patient-booking-info">
+                <h3>Dr. {{ booking.doctor_first_name }} {{ booking.doctor_last_name or '' }}</h3>
+                <p class="patient-booking-hospital">{{ booking.hospital_name }}{% if booking.branch_name %} – {{ booking.branch_name }}{% endif %}{% if booking.city %}, {{ booking.city }}{% endif %}</p>
+                <p><strong>Appointment:</strong> {{ (booking.start_at_ist|string|replace('T', ' '))[:16] }} – {{ (booking.end_at_ist|string|replace('T', ' '))[:16] }} IST</p>
+                <p><strong>Consultation:</strong> {{ booking.consultation_type }}{% if booking.duration_minutes %} · {{ booking.duration_minutes }} minutes{% endif %}</p>
+                <p><strong>Fee:</strong> ₹{{ booking.consultation_fee or booking.fee or '0.00' }}</p>
+              </div>
+              <div class="patient-booking-actions">
+                <span class="status-pill {{ 'good' if status in ['BOOKED', 'CONFIRMED', 'COMPLETED'] else 'warning' if status == 'NO_SHOW' or status.startswith('CANCELLED') else 'muted-pill' }}">{{ 'Confirmed' if status in ['BOOKED', 'CONFIRMED'] else 'Cancelled' if status.startswith('CANCELLED') else 'Completed' if status == 'COMPLETED' else 'No Show' if status == 'NO_SHOW' else status|replace('_', ' ')|title }}</span>
+                {% if status.startswith('CANCELLED') %}
+                  <small class="cancellation-origin">{{ 'Cancelled by doctor' if (booking.cancellation_type|string|upper) == 'DOCTOR' or status == 'CANCELLED_BY_DOCTOR' else 'Cancelled by patient' if (booking.cancellation_type|string|upper) == 'PATIENT' or status == 'CANCELLED_BY_PATIENT' else 'Cancellation source unavailable' }}</small>
+                {% endif %}
+                {% if booking.reschedule_count|default(0)|int > 0 %}
+                  {% set times_rescheduled = booking.reschedule_count|default(0)|int %}
+                  <span class="status-pill muted-pill reschedule-count-pill" title="Rescheduled {{ times_rescheduled }} of {{ max_reschedules }} allowed times" aria-label="Rescheduled {{ times_rescheduled }} of {{ max_reschedules }} allowed times"><span>Rescheduled</span>&nbsp;{{ times_rescheduled }} of {{ max_reschedules }}</span>
+                {% endif %}
+                {% if status in ['BOOKED', 'CONFIRMED'] and booking_date >= today %}
+                  {% set reschedules_used = booking.reschedule_count|default(0)|int %}
+                  {% if reschedules_used >= max_reschedules %}
+                    <small class="cancellation-origin reschedule-limit-note">Reschedule limit reached ({{ reschedules_used }} of {{ max_reschedules }} used)</small>
+                  {% elif booking.reschedule_allowed|default(false) %}
+                    <a class="btn secondary" href="{{ url_for('patient.reschedule_form', appointment_id=booking.appointment_id) }}">Reschedule</a>
+                  {% else %}
+                    <small class="cancellation-origin reschedule-limit-note">Rescheduling is available only more than 6 hours before the appointment.</small>
+                  {% endif %}
+                  <form method="post" action="{{ url_for('patient.cancel_booking', appointment_id=booking.appointment_id) }}" onsubmit="return confirm('Cancel this appointment? The applicable refund will be calculated using the cancellation policy.');">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <button class="btn danger-ghost" type="submit">Cancel appointment</button>
+                  </form>
+                {% endif %}
+                {% set refund = refund_by_appointment.get(booking.appointment_id|string) if refund_by_appointment else none %}
+                {% if refund %}
+                  <div class="patient-refund-summary"><strong>Refund:</strong> ₹{{ refund.refund_amount }} ({{ refund.refund_percentage }}%) · <strong>Deduction:</strong> {{ refund.deduction_percentage|default(100 - (refund.refund_percentage|float))|round(0)|int }}%</div>
+                {% endif %}
+              </div>
             </article>
             {% endfor %}
           </div>
@@ -182,40 +317,132 @@
           {% endif %}
         </section>
       </section>
+
+      <section class="patient-page" id="waitlists" data-patient-page="waitlists" hidden>
+        <section class="panel">
+          <div class="toolbar"><div><span class="eyebrow">WAITLIST</span><h2>Waitlists &amp; Hold Offers</h2><p class="muted">Track your place in a queue and accept an exclusive 15-minute seat offer when one becomes available.</p></div><a class="btn secondary" href="{{ url_for('patient.waitlists') }}#waitlists">↻ Refresh</a></div>
+          {% if waitlists %}
+          <div class="patient-waitlist-list">
+            {% for entry in waitlists %}
+            <article class="panel patient-waitlist-card">
+              <div class="patient-waitlist-info">
+                <h3>Dr. {{ entry.doctor_name }}</h3>
+                {% if entry.specialisations_display %}<p>{{ entry.specialisations_display }}</p>{% endif %}
+                <p><strong>Requested slot:</strong> {{ entry.slot_display }} IST</p>
+                <p><strong>Status:</strong> <span class="status-pill {{ 'good' if entry.status == 'OFFERED' else 'warning' if entry.status == 'WAITING' else 'muted-pill' }}">{{ entry.status|replace('_',' ')|title }}</span></p>
+                {% if entry.status == 'WAITING' and entry.position %}<p><strong>Queue position:</strong> {{ entry.position }}</p>{% endif %}
+                {% if entry.status == 'OFFERED' %}
+                  {% if entry.expires_display %}<p><strong>Offer expires:</strong> {{ entry.expires_display }}</p>{% endif %}
+                  {% if entry.offer_id %}
+                  <form method="post" action="{{ url_for('patient.accept_waitlist_offer', offer_id=entry.offer_id) }}" onsubmit="return confirm('Accept this exclusive seat offer and confirm the appointment?');">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <button class="btn primary" type="submit">Accept offer</button>
+                  </form>
+                  {% else %}<p class="muted">Your offer is being refreshed. Reload shortly to accept it.</p>{% endif %}
+                {% elif entry.status == 'WAITING' %}
+                  <form method="post" action="{{ url_for('patient.leave_waitlist') }}" onsubmit="return confirm('Leave this waitlist?');">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <input type="hidden" name="slot_id" value="{{ entry.slotId }}">
+                    <button class="btn danger-ghost" type="submit">Leave waitlist</button>
+                  </form>
+                {% endif %}
+              </div>
+            </article>
+            {% endfor %}
+          </div>
+          {% else %}
+          <div class="empty-state"><div class="empty-icon">◷</div><h3>No waitlists yet</h3><p>When a consultation slot is full, open the doctor's slots and choose <strong>Join waitlist</strong>.</p><a class="btn primary" href="{{ url_for('patient.dashboard') }}#find-doctors">Find doctors</a></div>
+          {% endif %}
+        </section>
+      </section>
+
+      <section class="patient-page" id="reschedule" data-patient-page="reschedule" hidden>
+        <section class="panel">
+          <div class="toolbar"><div><span class="eyebrow">APPOINTMENTS</span><h2>Reschedule appointment</h2><p class="muted">Choose an available slot for the same doctor and consultation type. Each appointment can be rescheduled a maximum of {{ max_reschedules }} times.</p></div></div>
+          {% if reschedule_booking %}
+          <div class="patient-reschedule-summary">
+            <p><strong>Appointment:</strong> #{{ reschedule_booking.appointment_id }}</p>
+            <p><strong>Current time:</strong> {{ reschedule_booking.start_at_ist }} IST</p>
+            <p><strong>Doctor:</strong> Dr. {{ reschedule_booking.doctor_first_name or reschedule_booking.doctor_name or reschedule_booking.doctor_id }}</p>
+            {% set used = reschedule_booking.reschedule_count|default(0)|int %}
+            <p><strong>Reschedules used:</strong> {{ used }} of {{ max_reschedules }}{% if max_reschedules - used == 1 %} · this is your last reschedule for this appointment{% endif %}</p>
+          </div>
+          <form method="get" action="{{ url_for('patient.reschedule_form', appointment_id=reschedule_booking.appointment_id) }}" class="form-grid patient-reschedule-date">
+            <label>New appointment date<input type="date" name="date" min="{{ today }}" value="{{ reschedule_date }}" required></label>
+            <button class="btn secondary" type="submit">Find available slots</button>
+          </form>
+          {% if target_slots %}
+          <form method="post" action="{{ url_for('patient.submit_reschedule', appointment_id=reschedule_booking.appointment_id) }}" class="form-grid patient-reschedule-submit" onsubmit="return confirm('Start the reschedule? Your original appointment remains in place unless the new slot is successfully secured.');">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <label>Available matching slots
+              <select name="target_slot_time" required>
+                <option value="">Select a new time</option>
+                {% for slot in target_slots %}<option value="{{ slot.slotTime }}">{{ slot.display_time }} IST · {{ slot.freeSeats }} seat(s) available</option>{% endfor %}
+              </select>
+            </label>
+            <button class="btn primary" type="submit">Confirm reschedule request</button>
+          </form>
+          {% else %}<div class="empty-state compact-empty"><h3>No matching slots on this date</h3><p>Choose another date. Only the same consultation type is eligible.</p></div>{% endif %}
+          {% else %}<div class="empty-state"><h3>Appointment details unavailable</h3><a class="btn secondary" href="{{ url_for('patient.booking_history') }}#booking-history">Back to booking history</a></div>{% endif %}
+          <div class="patient-back-link"><a class="btn secondary" href="{{ url_for('patient.booking_history') }}#booking-history">← Back to booking history</a></div>
+        </section>
+      </section>
     </div>
   </main>
 </div>
 <style>
-.patient-content{max-width:1400px;min-width:0}.patient-page[hidden]{display:none!important}
+.patient-content{max-width:1400px;min-width:0}.patient-waitlist-list{display:grid;gap:14px}.patient-waitlist-card{margin:0;padding:18px}.patient-waitlist-info h3{margin:0 0 8px}.patient-waitlist-info p{margin:7px 0;color:var(--muted);font-size:13px}.patient-waitlist-info form{margin-top:12px}.patient-reschedule-summary{padding:14px;border:1px solid var(--border,var(--line));border-radius:12px;margin:14px 0}.patient-reschedule-summary p{margin:5px 0}.patient-reschedule-date,.patient-reschedule-submit{display:flex;align-items:end;gap:12px;margin:16px 0}.patient-reschedule-date label,.patient-reschedule-submit label{flex:1;display:grid;gap:6px}.patient-reschedule-date input,.patient-reschedule-submit select{min-height:42px;width:100%}.patient-page[hidden]{display:none!important}
  .patient-email-control{position:relative;display:flex;align-items:center}.patient-email-control input{width:100%;padding-right:42px;cursor:not-allowed}.patient-email-lock{position:absolute;right:13px;opacity:0;color:var(--muted);pointer-events:none;transition:opacity .15s ease}.patient-email-field:hover .patient-email-lock,.patient-email-field:focus-within .patient-email-lock{opacity:1}
-.patient-stat-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+.patient-stat-grid{grid-template-columns:repeat(3,minmax(0,1fr))}.patient-metric-cards{margin:17px 0}.metric-strong{font-weight:700;margin:4px 0}.metric-line{margin:4px 0;font-size:13px}.metric-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}.metric-warn{color:#c98a1b!important}.metric-offer{display:grid;gap:3px;padding:10px 12px;border-radius:10px;background:var(--accent);color:var(--primary2);margin:6px 0}.metric-offer small{color:var(--primary2)}.metric-bar{height:8px;border-radius:9px;background:rgba(201,138,27,.45);overflow:hidden;margin:10px 0}.metric-bar span{display:block;height:100%;background:var(--primary)}
 .patient-welcome-panel{margin-top:18px}.patient-quick-links{display:flex;gap:10px;flex-wrap:wrap;margin-top:18px}
 .patient-doctor-grid,.patient-slot-grid,.patient-type-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
 .patient-doctor-card{margin:0;display:flex;align-items:center;gap:14px;min-width:0;flex-wrap:wrap}
 .patient-doctor-card h3{margin:0 0 4px;font-size:15px}.patient-doctor-card p,.patient-doctor-card small{margin:0;color:var(--muted)}
 .patient-doctor-info{flex:1;min-width:160px}.patient-doctor-info .doctor-meta{margin:5px 0 0;font-size:12px;color:var(--muted);line-height:1.45;overflow-wrap:anywhere}.patient-doctor-info .doctor-meta strong{color:var(--text)}.patient-doctor-card .btn{white-space:nowrap}
-.patient-doctor-avatar{width:76px;height:76px;flex:0 0 76px;border-radius:50%;overflow:hidden;display:grid;place-items:center}
+.patient-doctor-avatar{width:76px;height:76px;flex:0 0 76px;border-radius:50%;overflow:hidden;display:grid;place-items:center}\n.patient-doctor-avatar [hidden]{display:none!important}
 .patient-doctor-photo{width:100%;height:100%;border-radius:50%;object-fit:cover;display:block;border:2px solid var(--border,var(--line))}
 .patient-photo-fallback{width:100%;height:100%}
 .doctor-active-label{display:flex;align-items:center;gap:6px;margin-top:7px;font-size:11px;color:var(--success,#35a987);font-weight:700}
 .doctor-active-label span{width:7px;height:7px;border-radius:50%;background:currentColor;display:inline-block}
 .patient-pagination{display:flex;align-items:center;justify-content:center;gap:16px;margin-top:22px;flex-wrap:wrap}.patient-pagination span{font-size:13px;color:var(--muted)}
 .patient-detail-grid{display:grid;grid-template-columns:1fr 1fr;gap:20px;margin:0}.patient-detail-grid h3,.patient-section-title{font-size:14px}.patient-type-grid{margin:12px 0 22px}.patient-type-grid .slot-card,.patient-slot-grid .slot-card{padding:16px}.patient-type-grid p,.patient-slot-grid p{margin:7px 0;color:var(--muted)}.patient-type-grid span{font-weight:700;color:var(--primary)}
-.patient-date-filter{align-items:end;margin:12px 0 18px}.patient-slot-toolbar{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin:8px 0 14px}.patient-slot-toolbar>p{margin:0;max-width:620px;font-size:13px}.patient-slot-filter{display:grid;gap:6px;min-width:220px;font-size:12px;font-weight:600;color:var(--muted)}.patient-slot-filter select{width:100%;min-height:42px}.patient-slot-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));align-items:stretch}.patient-slot-card{display:flex;flex-direction:column;gap:14px;min-width:0;min-height:150px;margin:0;padding:18px!important;overflow:hidden}.patient-slot-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;min-width:0}.patient-slot-time{display:grid;gap:5px;min-width:0}.patient-slot-time strong{font-size:22px;line-height:1.2;letter-spacing:.01em;overflow-wrap:anywhere}.patient-slot-time span{font-size:13px;color:var(--muted)}.patient-slot-heading .status-pill{flex:0 0 auto;white-space:nowrap}.patient-slot-details{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 14px;padding-top:12px;border-top:1px solid var(--border,var(--line));font-size:12px;color:var(--muted)}.patient-slot-details span{min-width:0;overflow-wrap:anywhere}.patient-slot-details strong{color:var(--text)}.patient-no-filter-results{margin-top:12px}.patient-profile-summary{display:flex;align-items:flex-start;gap:20px;margin:20px 0}.patient-detail-grid{flex:1;min-width:0}.patient-type-grid{grid-template-columns:repeat(auto-fit,minmax(190px,1fr))}.patient-type-grid .slot-card{min-width:0;overflow-wrap:anywhere}.patient-account-actions{display:flex;align-items:center;justify-content:space-between;gap:16px}.patient-account-actions h2{margin-bottom:4px}.patient-account-actions p{margin:0}
+.patient-date-filter{grid-template-columns:minmax(220px,420px) auto;align-items:end;margin:12px 0 18px}.patient-slot-toolbar{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin:8px 0 14px}.patient-slot-toolbar>p{margin:0;max-width:620px;font-size:13px}.patient-slot-filter{display:grid;gap:6px;min-width:220px;font-size:12px;font-weight:600;color:var(--muted)}.patient-slot-filter select{width:100%;min-height:42px}.patient-slot-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));align-items:stretch}.patient-slot-card[hidden]{display:none!important}.patient-slot-card{display:flex;flex-direction:column;gap:14px;min-width:0;min-height:150px;margin:0;padding:18px!important;overflow:hidden}.patient-slot-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;min-width:0}.patient-slot-time{display:grid;gap:5px;min-width:0}.patient-slot-time strong{font-size:22px;line-height:1.2;letter-spacing:.01em;overflow-wrap:anywhere}.patient-slot-time span{font-size:13px;color:var(--muted)}.patient-slot-heading .status-pill{flex:0 0 auto;white-space:nowrap}.patient-slot-details{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 14px;padding-top:12px;border-top:1px solid var(--border,var(--line));font-size:12px;color:var(--muted)}.patient-slot-details span{min-width:0;overflow-wrap:anywhere}.patient-slot-details strong{color:var(--text)}.patient-no-filter-results{margin-top:12px}.patient-book-slot-form{margin-top:14px}.patient-book-slot-form .btn{width:100%}.patient-profile-summary{display:flex;align-items:flex-start;gap:20px;margin:20px 0}.patient-detail-grid{flex:1;min-width:0}.patient-type-grid{grid-template-columns:repeat(auto-fit,minmax(190px,1fr))}.patient-type-grid .slot-card{min-width:0;overflow-wrap:anywhere}.patient-account-actions{display:flex;align-items:center;justify-content:space-between;gap:16px}.patient-account-actions h2{margin-bottom:4px}.patient-account-actions p{margin:0}
 .compact-empty{padding:22px}.patient-back-link{margin-top:20px}.patient-dropdown-note{margin-top:14px}
-.patient-profile-summary{display:flex;align-items:flex-start;gap:20px;margin:20px 0}.patient-booking-list{display:grid;gap:14px}.patient-booking-card{margin:0;display:flex;align-items:center;gap:18px;min-width:0}.patient-booking-info{flex:1;min-width:0}.patient-booking-info h3{margin:0 0 5px}.patient-booking-info p{font-size:13px;margin:5px 0;color:var(--muted);overflow-wrap:anywhere}.patient-booking-info small{color:var(--muted);overflow-wrap:anywhere}
+.patient-book-slot-form{margin-top:14px}.patient-book-slot-form .btn{width:100%}.patient-profile-summary{display:flex;align-items:flex-start;gap:20px;margin:20px 0}.patient-booking-list{display:grid;gap:14px}.patient-booking-card{margin:0;display:flex;align-items:center;gap:18px;min-width:0}.patient-booking-info{flex:1;min-width:0}.patient-booking-info h3{margin:0 0 5px}.patient-booking-info p{font-size:13px;margin:5px 0;color:var(--muted);overflow-wrap:anywhere}.patient-booking-info small{color:var(--muted);overflow-wrap:anywhere}
 @media(max-width:900px){.patient-stat-grid{grid-template-columns:1fr 1fr}.patient-doctor-grid,.patient-slot-grid,.patient-type-grid{grid-template-columns:1fr}}
 @media(max-width:650px){.patient-stat-grid,.patient-detail-grid{grid-template-columns:1fr}.patient-doctor-card{align-items:flex-start}.patient-account-actions{align-items:flex-start;flex-direction:column}.patient-date-filter{grid-template-columns:1fr}.patient-profile-summary,.patient-booking-card{align-items:flex-start;flex-wrap:wrap}.patient-booking-info{flex-basis:calc(100% - 100px)}.patient-page .toolbar{align-items:flex-start;flex-wrap:wrap}}
+
+/* Simplified patient booking history */
+.patient-booking-card{display:grid;grid-template-columns:64px minmax(0,1fr) minmax(150px,auto);align-items:center;gap:18px;padding:20px}
+.patient-booking-card .patient-doctor-avatar{width:64px;height:64px;flex:0 0 64px}
+.patient-booking-info{min-width:0;flex-basis:auto}
+.patient-booking-info h3{margin:0 0 5px;font-size:17px}
+.patient-booking-info p{margin:7px 0;font-size:13px;line-height:1.45}
+.patient-booking-info .patient-booking-hospital{font-size:14px;color:var(--text);font-weight:500}
+.patient-booking-actions{display:flex;flex-direction:column;align-items:flex-end;justify-content:center;gap:9px;min-width:150px;width:auto}
+.patient-booking-actions .status-pill{white-space:nowrap}
+.patient-booking-actions .cancellation-origin{font-size:12px;text-align:right;color:var(--muted)}
+.patient-refund-summary{max-width:none;text-align:right;font-size:13px;padding:9px 12px;border-radius:10px;background:rgba(255,255,255,.06)}
+.patient-booking-card[hidden]{display:none!important}
+@media(max-width:760px){
+  .patient-booking-card{grid-template-columns:52px minmax(0,1fr);gap:12px;padding:15px}
+  .patient-booking-card .patient-doctor-avatar{width:52px;height:52px}
+  .patient-booking-info{grid-column:2;min-width:0}
+  .patient-booking-actions{grid-column:2;align-items:flex-start;width:100%;min-width:0}
+  .patient-booking-actions .cancellation-origin,.patient-refund-summary{text-align:left}
+  .patient-refund-summary{width:fit-content}
+}
+
 </style>
 <script>
 (function(){
   const pages=[...document.querySelectorAll('[data-patient-page]')];
   const links=[...document.querySelectorAll('[data-patient-nav]')];
-  const titles={overview:'Overview',profile:'My profile','find-doctors':'Find doctors','booking-history':'My Booking History','doctor-detail':'Doctor profile'};
+  const titles={overview:'Overview',profile:'My profile','find-doctors':'Find doctors','booking-history':'My Booking History','doctor-detail':'Doctor profile',waitlists:'Waitlist',reschedule:'Reschedule appointment'};
   function showPage(name){
     if(!pages.some(p=>p.dataset.patientPage===name)) name='overview';
     pages.forEach(p=>{p.hidden=p.dataset.patientPage!==name;});
-    const activeNav=name==='doctor-detail'?'find-doctors':name;links.forEach(a=>a.classList.toggle('active',a.dataset.patientNav===activeNav));
+    const activeNav=name==='doctor-detail'?'find-doctors':name==='reschedule'?'booking-history':name;links.forEach(a=>a.classList.toggle('active',a.dataset.patientNav===activeNav));
     const title=document.querySelector('[data-page-title]');if(title)title.textContent=titles[name]||'Overview';
     document.querySelector('#sidebar')?.classList.remove('open');
   }
@@ -225,21 +452,86 @@
   document.querySelectorAll('a[href="#find-doctors"]').forEach(a=>a.addEventListener('click',()=>showPage('find-doctors')));
   route();
 
+  const bookingFilters=[...document.querySelectorAll('[data-booking-filter]')];
+  const bookingCards=[...document.querySelectorAll('[data-booking-card]')];
+  const bookingFilterEmpty=document.querySelector('[data-booking-filter-empty]');
+  // Show live counts on each status tab and filter the cards in place.
+  const todayForBookings={{ today|tojson }};
+  const bookingCounts={upcoming:0,all:bookingCards.length,completed:0,no_show:0,cancelled:0};
+  bookingCards.forEach(card=>{
+    const status=card.dataset.bookingStatus;
+    if(Object.prototype.hasOwnProperty.call(bookingCounts,status)) bookingCounts[status]++;
+    if(status==='confirmed' && (card.dataset.bookingDate||'')>=todayForBookings) bookingCounts.upcoming++;
+  });
+  Object.entries(bookingCounts).forEach(([status,count])=>{
+    const countNode=document.querySelector(`[data-booking-filter-count="${status}"]`);
+    if(countNode) countNode.textContent=String(count);
+  });
+  function applyBookingFilter(selected){
+    let visible=0;
+    bookingFilters.forEach(item=>{
+      const active=item.dataset.bookingFilter===selected;
+      item.classList.toggle('active',active);
+      item.setAttribute('aria-pressed',active?'true':'false');
+    });
+    bookingCards.forEach(card=>{
+      const status=card.dataset.bookingStatus;
+      const isUpcoming=status==='confirmed' && (card.dataset.bookingDate||'')>=todayForBookings;
+      const show=selected==='all'||(selected==='upcoming'?isUpcoming:status===selected);
+      card.hidden=!show;
+      if(show) visible++;
+    });
+    if(bookingFilterEmpty) bookingFilterEmpty.hidden=visible!==0;
+  }
+  bookingFilters.forEach(button=>button.addEventListener('click',()=>applyBookingFilter(button.dataset.bookingFilter)));
+  applyBookingFilter('all');
+
   const slotFilter=document.getElementById('patient-slot-type-filter');
   const slotCards=[...document.querySelectorAll('.patient-slot-card')];
   const noSlotResults=document.getElementById('patient-slot-no-results');
   if(slotFilter){
-    slotFilter.addEventListener('change',()=>{
-      const selectedType=slotFilter.value;
+    function applyConsultationFilter(){
+      const selectedType=String(slotFilter.value || 'all').trim();
       let visibleCount=0;
       slotCards.forEach(card=>{
-        const visible=selectedType==='all'||card.dataset.consultationType===selectedType;
+        const cardType=String(card.dataset.consultationType || '').trim();
+        const visible=selectedType==='all' || (cardType!=='' && cardType===selectedType);
         card.hidden=!visible;
         if(visible) visibleCount+=1;
       });
       if(noSlotResults) noSlotResults.hidden=visibleCount!==0;
-    });
+    }
+    slotFilter.addEventListener('change',applyConsultationFilter);
+    // Apply the selected consultation type immediately, not only after
+    // the patient changes the dropdown.
+    applyConsultationFilter();
   }
 })();
 </script>
+<style>
+.patient-booking-card[hidden]{display:none!important}
+.patient-booking-actions .btn{white-space:nowrap}
+.patient-refund-summary{display:block;width:100%;max-width:220px;text-align:right;line-height:1.5;overflow-wrap:anywhere;color:var(--muted);font-size:12px}
+.patient-refund-summary strong{color:var(--text)}
+.patient-booking-actions{display:flex;flex-direction:column;align-items:flex-end;justify-content:center;gap:10px;min-width:150px}
+.patient-booking-actions form{margin:0}
+@media(max-width:760px){.patient-booking-actions{align-items:flex-start;width:100%}.patient-refund-summary{text-align:left}}
+</style>
+
+<style>
+.cancellation-origin{display:block;margin-top:5px;color:var(--muted,#9db0bd);font-size:.82rem;font-weight:600}
+</style>
+
+<style>
+.patient-booking-filter-nav{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:18px 0 22px;padding:6px;border:1px solid var(--border,rgba(255,255,255,.12));border-radius:14px;background:rgba(5,18,25,.24);width:fit-content;max-width:100%}
+.patient-booking-filter-nav button{display:inline-flex;align-items:center;justify-content:center;gap:9px;min-height:40px;padding:8px 14px;border:1px solid transparent;border-radius:10px;background:transparent;color:var(--muted,#a9bdc9);font:inherit;font-size:13px;font-weight:650;white-space:nowrap;cursor:pointer;transition:background .16s ease,border-color .16s ease,color .16s ease,transform .16s ease}
+.patient-booking-filter-nav button:hover{background:rgba(255,255,255,.055);color:var(--text,#eaf2f7)}
+.patient-booking-filter-nav button:focus-visible{outline:2px solid #53c5bb;outline-offset:2px}
+.patient-booking-filter-nav button.active{background:rgba(83,197,187,.15);border-color:rgba(83,197,187,.55);color:#65d5ca;box-shadow:0 2px 8px rgba(0,0,0,.12)}
+.patient-booking-filter-nav .filter-count{display:inline-flex;align-items:center;justify-content:center;min-width:21px;height:21px;padding:0 6px;border-radius:999px;background:rgba(255,255,255,.09);color:inherit;font-size:11px;font-weight:750;font-variant-numeric:tabular-nums}
+.patient-booking-filter-nav button.active .filter-count{background:rgba(83,197,187,.22);color:#8ce5dc}
+.patient-booking-filter-empty{margin:0 0 18px;padding:18px 20px;border:1px dashed var(--border,rgba(255,255,255,.18));border-radius:12px;background:rgba(255,255,255,.025)}
+.patient-booking-filter-empty[hidden]{display:none!important}
+@media(max-width:620px){.patient-booking-filter-nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:100%}.patient-booking-filter-nav button{justify-content:space-between}.patient-booking-filter-nav button:first-child{grid-column:1/-1}}
+</style>
 {% endblock %}

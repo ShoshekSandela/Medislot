@@ -72,6 +72,43 @@ Parameters:
     Type: String
     Default: /medislot/dev/jwt/signing-secret
 
+  RescheduleLambdaRoleArn:
+    Type: String
+  WaitlistLambdaRoleArn:
+    Type: String
+  HoldOffersLambdaRoleArn:
+    Type: String
+  NotificationLambdaRoleArn:
+    Type: String
+  ReminderLambdaRoleArn:
+    Type: String
+  NoShowLambdaRoleArn:
+    Type: String
+
+  RescheduleStateMachineRoleArn:
+    Type: String
+  SchedulerRoleArn:
+    Type: String
+  WaitlistTableName:
+    Type: String
+    Default: medislot-dev-waitlist
+  HoldOffersTableName:
+    Type: String
+    Default: medislot-dev-hold-offers
+  NotificationLogTableName:
+    Type: String
+    Default: medislot-dev-notification-log
+  NotificationQueueArn:
+    Type: String
+  WaitlistQueueArn:
+    Type: String
+  PatientTopicArn:
+    Type: String
+  DoctorTopicArn:
+    Type: String
+  AlarmTopicArn:
+    Type: String
+    Description: SNS topic that receives CloudWatch alarm state changes
 Resources:
 
   # API Gateway account-level role for publishing execution logs.
@@ -130,6 +167,8 @@ Resources:
           DB_NAME: !Ref DatabaseName
           AUTH_TOKENS_TABLE: !Ref AuthTokensTableName
           JWT_SECRET_PARAMETER: !Ref JwtSecretParameter
+          PATIENT_TOPIC_ARN: !Ref PatientTopicArn
+          DOCTOR_TOPIC_ARN: !Ref DoctorTopicArn
       Tags:
         - Key: Project
           Value: MediSlot
@@ -195,6 +234,8 @@ Resources:
           DB_NAME: !Ref DatabaseName
           PROFILE_PHOTOS_BUCKET: !Ref ProfilePhotosBucketName
           SLOTS_TABLE_NAME: !Ref SlotsTableName
+          WAITLIST_TABLE_NAME: !Ref WaitlistTableName
+          HOLD_OFFERS_TABLE_NAME: !Ref HoldOffersTableName
           SLOT_MATERIALIZER_FUNCTION_NAME: !Sub medislot-${Environment}-slot-materializer
       Tags:
         - Key: Project
@@ -229,6 +270,9 @@ Resources:
           DB_HOST: !Ref DatabaseHost
           DB_NAME: !Ref DatabaseName
           PROFILE_PHOTOS_BUCKET: !Ref ProfilePhotosBucketName
+          WAITLIST_TABLE_NAME: !Ref WaitlistTableName
+          HOLD_OFFERS_TABLE_NAME: !Ref HoldOffersTableName
+          MEDISLOT_WAITLIST_MAX_ACTIVE: '5'
       Tags:
         - Key: Project
           Value: MediSlot
@@ -265,9 +309,13 @@ Resources:
           DB_NAME: !Ref DatabaseName
           SLOTS_TABLE_NAME: !Ref SlotsTableName
           IDEMPOTENCY_TABLE_NAME: !Ref IdempotencyTableName
+          WAITLIST_TABLE_NAME: !Ref WaitlistTableName
+          HOLD_OFFERS_TABLE_NAME: !Ref HoldOffersTableName
           REFUND_TIERS_PARAMETER: !Sub /medislot/${Environment}/refund/tiers
-          MAX_ACTIVE_APPOINTMENTS_PER_PATIENT: '5'
+          MAX_ACTIVE_APPOINTMENTS_PER_PATIENT: '3'
+          MAX_APPOINTMENTS_PER_DOCTOR_PER_WEEK: '3'
           BOOKING_MAX_RETRIES: '5'
+          RESCHEDULE_STATE_MACHINE_ARN: !Ref RescheduleStateMachine
       Tags:
         - Key: Project
           Value: MediSlot
@@ -287,7 +335,7 @@ Resources:
         S3Bucket: !Ref LambdaCodeBucket
         S3Key: !Ref LambdaCodeKey
       MemorySize: 512
-      Timeout: 60
+      Timeout: 300
       VpcConfig:
         SubnetIds:
           - !Ref PrivateSubnetAId
@@ -592,6 +640,26 @@ Resources:
           - arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FunctionArn}/invocations
           - FunctionArn: !GetAtt AppointmentLambda.Arn
 
+  # PATCH /appointments/{id} (reschedule) goes straight to the Reschedule Lambda
+  # so its requests, rejections and errors are logged in
+  # /aws/lambda/medislot-<env>-reschedule. API Gateway prefers an explicit method
+  # over ANY on the same resource; every other method still reaches the
+  # Appointment Lambda through AppointmentsProxyMethod.
+  AppointmentsProxyPatchMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref MediSlotApi
+      ResourceId: !Ref AppointmentsProxyResource
+      HttpMethod: PATCH
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref MediSlotApiAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub
+          - arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FunctionArn}/invocations
+          - FunctionArn: !GetAtt RescheduleLambda.Arn
+
   # =========================================================
   # LAMBDA INVOCATION PERMISSIONS
   # =========================================================
@@ -633,6 +701,15 @@ Resources:
       SourceArn: !Sub
         arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MediSlotApi}/*/*/appointments*
 
+  RescheduleApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref RescheduleLambda
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub
+        arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MediSlotApi}/*/PATCH/appointments/*
+
   AuthorizerApiPermission:
     Type: AWS::Lambda::Permission
     Properties:
@@ -643,13 +720,701 @@ Resources:
         arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MediSlotApi}/authorizers/*
 
   # =========================================================
+  # MILESTONE 6 LAMBDAS
+  # =========================================================
+  RescheduleLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub medislot-${Environment}-reschedule
+      Runtime: python3.12
+      Handler: lambdas.reschedule.reschedule.lambda_handler
+      Role: !Ref RescheduleLambdaRoleArn
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Ref LambdaCodeKey
+      MemorySize: 256
+      Timeout: 30
+      VpcConfig:
+        SubnetIds:
+          - !Ref PrivateSubnetAId
+          - !Ref PrivateSubnetBId
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroupId
+      Environment:
+        Variables:
+          ENVIRONMENT: !Ref Environment
+          DB_SECRET_ARN: !Ref DatabaseSecretArn
+          DB_HOST: !Ref DatabaseHost
+          DB_NAME: !Ref DatabaseName
+          USE_SSM_SETTINGS: '1'
+          SLOTS_TABLE_NAME: !Ref SlotsTableName
+          MAX_APPOINTMENTS_PER_DOCTOR_PER_WEEK: '3'
+          # Built from the name: referencing the state machine resource would be circular,
+          # because the state machine definition references this function.
+          RESCHEDULE_STATE_MACHINE_ARN: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:medislot-${Environment}-reschedule-saga
+      Tags:
+        - Key: Project
+          Value: MediSlot
+
+  WaitlistLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub medislot-${Environment}-waitlist
+      Runtime: python3.12
+      Handler: lambdas.waitlist.waitlist.lambda_handler
+      Role: !Ref WaitlistLambdaRoleArn
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Ref LambdaCodeKey
+      MemorySize: 256
+      Timeout: 30
+      VpcConfig:
+        SubnetIds:
+          - !Ref PrivateSubnetAId
+          - !Ref PrivateSubnetBId
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroupId
+      Environment:
+        Variables:
+          ENVIRONMENT: !Ref Environment
+          DB_SECRET_ARN: !Ref DatabaseSecretArn
+          DB_HOST: !Ref DatabaseHost
+          DB_NAME: !Ref DatabaseName
+          USE_SSM_SETTINGS: '1'
+          SLOTS_TABLE_NAME: !Ref SlotsTableName
+          WAITLIST_TABLE_NAME: !Ref WaitlistTableName
+          HOLD_OFFERS_TABLE_NAME: !Ref HoldOffersTableName
+          MEDISLOT_WAITLIST_MAX_ACTIVE: '5'
+          MAX_APPOINTMENTS_PER_DOCTOR_PER_WEEK: '3'
+      Tags:
+        - Key: Project
+          Value: MediSlot
+
+  HoldOffersLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub medislot-${Environment}-hold-offers
+      Runtime: python3.12
+      Handler: lambdas.hold_offers.hold_offers.lambda_handler
+      Role: !Ref HoldOffersLambdaRoleArn
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Ref LambdaCodeKey
+      MemorySize: 256
+      Timeout: 60
+      VpcConfig:
+        SubnetIds:
+          - !Ref PrivateSubnetAId
+          - !Ref PrivateSubnetBId
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroupId
+      Environment:
+        Variables:
+          ENVIRONMENT: !Ref Environment
+          DB_SECRET_ARN: !Ref DatabaseSecretArn
+          DB_HOST: !Ref DatabaseHost
+          DB_NAME: !Ref DatabaseName
+          USE_SSM_SETTINGS: '1'
+          SLOTS_TABLE_NAME: !Ref SlotsTableName
+          WAITLIST_TABLE_NAME: !Ref WaitlistTableName
+          HOLD_OFFERS_TABLE_NAME: !Ref HoldOffersTableName
+          MEDISLOT_WAITLIST_HOLD_SECONDS: '900'
+      Tags:
+        - Key: Project
+          Value: MediSlot
+
+  NotificationLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub medislot-${Environment}-notification
+      Runtime: python3.12
+      Handler: lambdas.notification.notification.lambda_handler
+      Role: !Ref NotificationLambdaRoleArn
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Ref LambdaCodeKey
+      MemorySize: 256
+      Timeout: 60
+      VpcConfig:
+        SubnetIds:
+          - !Ref PrivateSubnetAId
+          - !Ref PrivateSubnetBId
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroupId
+      Environment:
+        Variables:
+          ENVIRONMENT: !Ref Environment
+          DB_SECRET_ARN: !Ref DatabaseSecretArn
+          DB_HOST: !Ref DatabaseHost
+          DB_NAME: !Ref DatabaseName
+          USE_SSM_SETTINGS: '1'
+          DISPATCH_LOG_TABLE_NAME: !Ref NotificationLogTableName
+          PATIENT_TOPIC_ARN: !Ref PatientTopicArn
+          DOCTOR_TOPIC_ARN: !Ref DoctorTopicArn
+          # Emails are delivered through SNS filtered email subscriptions.
+      Tags:
+        - Key: Project
+          Value: MediSlot
+
+  ReminderLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub medislot-${Environment}-reminder
+      Runtime: python3.12
+      Handler: lambdas.reminders.reminder.lambda_handler
+      Role: !Ref ReminderLambdaRoleArn
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Ref LambdaCodeKey
+      MemorySize: 256
+      Timeout: 120
+      VpcConfig:
+        SubnetIds:
+          - !Ref PrivateSubnetAId
+          - !Ref PrivateSubnetBId
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroupId
+      Environment:
+        Variables:
+          ENVIRONMENT: !Ref Environment
+          DB_SECRET_ARN: !Ref DatabaseSecretArn
+          DB_HOST: !Ref DatabaseHost
+          DB_NAME: !Ref DatabaseName
+          USE_SSM_SETTINGS: '1'
+          DISPATCH_LOG_TABLE_NAME: !Ref NotificationLogTableName
+          PATIENT_TOPIC_ARN: !Ref PatientTopicArn
+          DOCTOR_TOPIC_ARN: !Ref DoctorTopicArn
+          # Emails are delivered through SNS filtered email subscriptions.
+      Tags:
+        - Key: Project
+          Value: MediSlot
+
+  NoShowLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub medislot-${Environment}-no-show
+      Runtime: python3.12
+      Handler: lambdas.no_show.no_show.lambda_handler
+      Role: !Ref NoShowLambdaRoleArn
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Ref LambdaCodeKey
+      MemorySize: 256
+      Timeout: 60
+      VpcConfig:
+        SubnetIds:
+          - !Ref PrivateSubnetAId
+          - !Ref PrivateSubnetBId
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroupId
+      Environment:
+        Variables:
+          ENVIRONMENT: !Ref Environment
+          DB_SECRET_ARN: !Ref DatabaseSecretArn
+          DB_HOST: !Ref DatabaseHost
+          DB_NAME: !Ref DatabaseName
+          USE_SSM_SETTINGS: '1'
+      Tags:
+        - Key: Project
+          Value: MediSlot
+
+  NotificationEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      # Keep the SQS consumer active after every CloudFormation deployment.
+      # Without this explicit setting, an out-of-band disable can leave messages
+      # accumulating in SQS while the notification Lambda receives no invokes.
+      Enabled: true
+      EventSourceArn: !Ref NotificationQueueArn
+      FunctionName: !Ref NotificationLambda
+      BatchSize: 10
+      FunctionResponseTypes:
+        - ReportBatchItemFailures
+
+  # CloudWatch alarms are forwarded to the same notification Lambda. It looks
+  # up ACTIVE doctors in RDS and emails each registered address via the filtered
+  # doctor SNS topic (the same one-time SNS confirmation used for app emails).
+  AlarmTopicInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref NotificationLambda
+      Action: lambda:InvokeFunction
+      Principal: sns.amazonaws.com
+      SourceArn: !Ref AlarmTopicArn
+
+  AlarmTopicSubscription:
+    Type: AWS::SNS::Subscription
+    DependsOn: AlarmTopicInvokePermission
+    Properties:
+      TopicArn: !Ref AlarmTopicArn
+      Protocol: lambda
+      Endpoint: !GetAtt NotificationLambda.Arn
+
+  WaitlistEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      # Keep the seat-freed consumer active after every deployment.
+      # If this mapping is disabled out-of-band, SlotSeatFreed messages pile up
+      # and patients remain WAITING instead of receiving their 15-minute offer.
+      Enabled: true
+      EventSourceArn: !Ref WaitlistQueueArn
+      FunctionName: !Ref HoldOffersLambda
+      BatchSize: 10
+      FunctionResponseTypes:
+        - ReportBatchItemFailures
+
+  RescheduleStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub medislot-${Environment}-reschedule-saga
+      RoleArn: !Ref RescheduleStateMachineRoleArn
+      DefinitionString: !Sub
+        - |
+            {
+              "Comment": "MediSlot reschedule saga. Each Lambda task receives the whole state; results go to distinct paths so later steps can read earlier ones.",
+              "StartAt": "Validate",
+              "States": {
+                "Validate": {
+                  "Type": "Task",
+                  "Resource": "arn:aws:states:::lambda:invoke",
+                  "Parameters": {
+                    "FunctionName": "${RescheduleFunctionArn}",
+                    "Payload": {
+                      "operation": "validate",
+                      "input.$": "$"
+                    }
+                  },
+                  "ResultSelector": {
+                    "result.$": "$.Payload"
+                  },
+                  "ResultPath": "$.validated",
+                  "Retry": [
+                    {
+                      "ErrorEquals": [
+                        "Lambda.ServiceException",
+                        "Lambda.TooManyRequestsException"
+                      ],
+                      "IntervalSeconds": 1,
+                      "MaxAttempts": 3,
+                      "BackoffRate": 2
+                    }
+                  ],
+                  "Catch": [
+                    {
+                      "ErrorEquals": [
+                        "States.ALL"
+                      ],
+                      "ResultPath": "$.error",
+                      "Next": "Rejected"
+                    }
+                  ],
+                  "Next": "ClaimTarget"
+                },
+                "ClaimTarget": {
+                  "Type": "Task",
+                  "Resource": "arn:aws:states:::lambda:invoke",
+                  "Parameters": {
+                    "FunctionName": "${RescheduleFunctionArn}",
+                    "Payload": {
+                      "operation": "claim_target",
+                      "input.$": "$"
+                    }
+                  },
+                  "ResultSelector": {
+                    "result.$": "$.Payload"
+                  },
+                  "ResultPath": "$.claimed",
+                  "Retry": [
+                    {
+                      "ErrorEquals": [
+                        "Lambda.ServiceException",
+                        "Lambda.TooManyRequestsException"
+                      ],
+                      "IntervalSeconds": 1,
+                      "MaxAttempts": 3,
+                      "BackoffRate": 2
+                    }
+                  ],
+                  "Catch": [
+                    {
+                      "ErrorEquals": [
+                        "States.ALL"
+                      ],
+                      "ResultPath": "$.error",
+                      "Next": "Rejected"
+                    }
+                  ],
+                  "Next": "ReleaseOriginal"
+                },
+                "ReleaseOriginal": {
+                  "Type": "Task",
+                  "Resource": "arn:aws:states:::lambda:invoke",
+                  "Parameters": {
+                    "FunctionName": "${RescheduleFunctionArn}",
+                    "Payload": {
+                      "operation": "release_original",
+                      "input.$": "$"
+                    }
+                  },
+                  "ResultSelector": {
+                    "result.$": "$.Payload"
+                  },
+                  "ResultPath": "$.released",
+                  "Retry": [
+                    {
+                      "ErrorEquals": [
+                        "Lambda.ServiceException",
+                        "Lambda.TooManyRequestsException"
+                      ],
+                      "IntervalSeconds": 1,
+                      "MaxAttempts": 3,
+                      "BackoffRate": 2
+                    }
+                  ],
+                  "Catch": [
+                    {
+                      "ErrorEquals": [
+                        "States.ALL"
+                      ],
+                      "ResultPath": "$.error",
+                      "Next": "CompensateTarget"
+                    }
+                  ],
+                  "Next": "CommitAppointment"
+                },
+                "CommitAppointment": {
+                  "Type": "Task",
+                  "Resource": "arn:aws:states:::lambda:invoke",
+                  "Parameters": {
+                    "FunctionName": "${RescheduleFunctionArn}",
+                    "Payload": {
+                      "operation": "commit_appointment",
+                      "input.$": "$"
+                    }
+                  },
+                  "ResultSelector": {
+                    "result.$": "$.Payload"
+                  },
+                  "ResultPath": "$.committed",
+                  "Retry": [
+                    {
+                      "ErrorEquals": [
+                        "Lambda.ServiceException",
+                        "Lambda.TooManyRequestsException"
+                      ],
+                      "IntervalSeconds": 1,
+                      "MaxAttempts": 3,
+                      "BackoffRate": 2
+                    }
+                  ],
+                  "Catch": [
+                    {
+                      "ErrorEquals": [
+                        "States.ALL"
+                      ],
+                      "ResultPath": "$.error",
+                      "Next": "ReclaimOriginal"
+                    }
+                  ],
+                  "Next": "PublishRescheduled"
+                },
+                "PublishRescheduled": {
+                  "Type": "Task",
+                  "Resource": "arn:aws:states:::lambda:invoke",
+                  "Parameters": {
+                    "FunctionName": "${RescheduleFunctionArn}",
+                    "Payload": {
+                      "operation": "publish_rescheduled",
+                      "input.$": "$"
+                    }
+                  },
+                  "ResultPath": null,
+                  "Retry": [
+                    {
+                      "ErrorEquals": [
+                        "Lambda.ServiceException",
+                        "Lambda.TooManyRequestsException"
+                      ],
+                      "IntervalSeconds": 1,
+                      "MaxAttempts": 3,
+                      "BackoffRate": 2
+                    }
+                  ],
+                  "Next": "Rescheduled"
+                },
+                "CompensateTarget": {
+                  "Type": "Task",
+                  "Resource": "arn:aws:states:::lambda:invoke",
+                  "Parameters": {
+                    "FunctionName": "${RescheduleFunctionArn}",
+                    "Payload": {
+                      "operation": "compensate_target",
+                      "input.$": "$"
+                    }
+                  },
+                  "ResultPath": null,
+                  "Retry": [
+                    {
+                      "ErrorEquals": [
+                        "Lambda.ServiceException",
+                        "Lambda.TooManyRequestsException"
+                      ],
+                      "IntervalSeconds": 1,
+                      "MaxAttempts": 5,
+                      "BackoffRate": 2
+                    }
+                  ],
+                  "Next": "Compensated",
+                  "Catch": [
+                    {
+                      "ErrorEquals": [
+                        "States.ALL"
+                      ],
+                      "ResultPath": "$.error",
+                      "Next": "ReconciliationRequired"
+                    }
+                  ]
+                },
+                "ReclaimOriginal": {
+                  "Type": "Task",
+                  "Resource": "arn:aws:states:::lambda:invoke",
+                  "Parameters": {
+                    "FunctionName": "${RescheduleFunctionArn}",
+                    "Payload": {
+                      "operation": "reclaim_original",
+                      "input.$": "$"
+                    }
+                  },
+                  "ResultPath": null,
+                  "Retry": [
+                    {
+                      "ErrorEquals": [
+                        "Lambda.ServiceException",
+                        "Lambda.TooManyRequestsException"
+                      ],
+                      "IntervalSeconds": 1,
+                      "MaxAttempts": 3,
+                      "BackoffRate": 2
+                    }
+                  ],
+                  "Next": "UndoTargetAfterCommitFailure",
+                  "Catch": [
+                    {
+                      "ErrorEquals": [
+                        "States.ALL"
+                      ],
+                      "ResultPath": "$.error",
+                      "Next": "UndoTargetAfterCommitFailure"
+                    }
+                  ]
+                },
+                "UndoTargetAfterCommitFailure": {
+                  "Type": "Task",
+                  "Resource": "arn:aws:states:::lambda:invoke",
+                  "Parameters": {
+                    "FunctionName": "${RescheduleFunctionArn}",
+                    "Payload": {
+                      "operation": "compensate_target",
+                      "input.$": "$"
+                    }
+                  },
+                  "ResultPath": null,
+                  "Retry": [
+                    {
+                      "ErrorEquals": [
+                        "Lambda.ServiceException",
+                        "Lambda.TooManyRequestsException"
+                      ],
+                      "IntervalSeconds": 1,
+                      "MaxAttempts": 3,
+                      "BackoffRate": 2
+                    }
+                  ],
+                  "Next": "Compensated",
+                  "Catch": [
+                    {
+                      "ErrorEquals": [
+                        "States.ALL"
+                      ],
+                      "ResultPath": "$.error",
+                      "Next": "ReconciliationRequired"
+                    }
+                  ]
+                },
+                "Rejected": {
+                  "Type": "Fail",
+                  "Error": "RescheduleRejected",
+                  "Cause": "Validation or target claim refused. Appointment unchanged."
+                },
+                "Compensated": {
+                  "Type": "Fail",
+                  "Error": "RescheduleCompensated",
+                  "Cause": "A step failed after the target was claimed. Original appointment restored."
+                },
+                "ReconciliationRequired": {
+                  "Type": "Task",
+                  "Resource": "arn:aws:states:::lambda:invoke",
+                  "Parameters": {
+                    "FunctionName": "${RescheduleFunctionArn}",
+                    "Payload": {
+                      "operation": "mark_reconciliation_required",
+                      "input.$": "$"
+                    }
+                  },
+                  "ResultPath": null,
+                  "Next": "ReconciliationFailed"
+                },
+                "Rescheduled": {
+                  "Type": "Succeed"
+                },
+                "ReconciliationFailed": {
+                  "Type": "Fail",
+                  "Error": "RescheduleReconciliationRequired",
+                  "Cause": "Compensation could not complete. Reconcile seat counts for this execution."
+                }
+              }
+            }
+        - RescheduleFunctionArn: !GetAtt RescheduleLambda.Arn
+      Tags:
+        - Key: Project
+          Value: MediSlot
+
+  # Scheduled jobs. Every one is safe to run twice.
+  HoldExpirySchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub medislot-${Environment}-hold-expiry
+      Description: MediSlot hold-expiry schedule
+      ScheduleExpression: 'rate(1 minute)'
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      Target:
+        Arn: !GetAtt HoldOffersLambda.Arn
+        RoleArn: !Ref SchedulerRoleArn
+        Input: '{"action":"sweep-holds"}'
+
+  ReminderSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub medislot-${Environment}-reminders
+      Description: MediSlot reminders schedule
+      ScheduleExpression: 'rate(5 minutes)'
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      Target:
+        Arn: !GetAtt ReminderLambda.Arn
+        RoleArn: !Ref SchedulerRoleArn
+        Input: '{}'
+
+  NoShowSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub medislot-${Environment}-no-show
+      Description: MediSlot no-show schedule
+      ScheduleExpression: 'rate(15 minutes)'
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      Target:
+        Arn: !GetAtt NoShowLambda.Arn
+        RoleArn: !Ref SchedulerRoleArn
+        Input: '{}'
+
+
+  # =========================================================
+  # MILESTONE 6 API ROUTES
+  # =========================================================
+  WaitlistResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref MediSlotApi
+      ParentId: !GetAtt MediSlotApi.RootResourceId
+      PathPart: waitlist
+  WaitlistRootMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref MediSlotApi
+      ResourceId: !Ref WaitlistResource
+      HttpMethod: ANY
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref MediSlotApiAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub
+          - arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FunctionArn}/invocations
+          - FunctionArn: !GetAtt WaitlistLambda.Arn
+
+  WaitlistOffersResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref MediSlotApi
+      ParentId: !GetAtt MediSlotApi.RootResourceId
+      PathPart: waitlist-offers
+  WaitlistOffersProxyResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref MediSlotApi
+      ParentId: !Ref WaitlistOffersResource
+      PathPart: '{proxy+}'
+  WaitlistOffersProxyMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref MediSlotApi
+      ResourceId: !Ref WaitlistOffersProxyResource
+      HttpMethod: ANY
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref MediSlotApiAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub
+          - arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FunctionArn}/invocations
+          - FunctionArn: !GetAtt WaitlistLambda.Arn
+
+  PatientMeResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref MediSlotApi
+      ParentId: !Ref PatientsResource
+      PathPart: me
+  PatientMeWaitlistsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref MediSlotApi
+      ParentId: !Ref PatientMeResource
+      PathPart: waitlists
+  PatientMeWaitlistsGetMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref MediSlotApi
+      ResourceId: !Ref PatientMeWaitlistsResource
+      HttpMethod: GET
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref MediSlotApiAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub
+          - arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FunctionArn}/invocations
+          - FunctionArn: !GetAtt PatientLambda.Arn
+
+  WaitlistApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref WaitlistLambda
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub
+        arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${MediSlotApi}/*/*/waitlist*
+
+  # =========================================================
   # API DEPLOYMENT
   # =========================================================
 
   # NOTE: API Gateway only publishes new routes when a NEW deployment is created.
   # CloudFormation creates one only when this logical ID changes, so bump the
   # suffix (V3 -> V4 ...) whenever routes or methods are added or changed.
-  MediSlotApiDeploymentV5:
+  MediSlotApiDeploymentV7:
     Type: AWS::ApiGateway::Deployment
     DependsOn:
       - AuthMethod
@@ -663,6 +1428,10 @@ Resources:
       - PatientAppointmentsGetMethod
       - AppointmentsRootMethod
       - AppointmentsProxyMethod
+      - AppointmentsProxyPatchMethod
+      - WaitlistRootMethod
+      - WaitlistOffersProxyMethod
+      - PatientMeWaitlistsGetMethod
     Properties:
       RestApiId: !Ref MediSlotApi
       Description: !Sub MediSlot ${Environment} API deployment
@@ -675,7 +1444,7 @@ Resources:
       - ApiGatewayAccount
     Properties:
       RestApiId: !Ref MediSlotApi
-      DeploymentId: !Ref MediSlotApiDeploymentV5
+      DeploymentId: !Ref MediSlotApiDeploymentV7
       StageName: !Ref Environment
       AccessLogSetting:
         DestinationArn: !GetAtt ApiGatewayAccessLogGroup.Arn
@@ -687,6 +1456,18 @@ Resources:
           MetricsEnabled: true
           DataTraceEnabled: false
 
+
+
+  # Refund policy used by the Appointment Lambda.
+  # Patient cancellations: 100% at >=48h, 50% at >=24h, otherwise 0%.
+  # Doctor cancellations are handled separately as a 100% refund.
+  RefundTiersParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /medislot/${Environment}/refund/tiers
+      Type: String
+      Description: MediSlot appointment cancellation refund tiers
+      Value: '{"tiers":[{"name":"MORE_THAN_48_HOURS","minimum_hours_before":48,"exclusive_minimum":true,"refund_percentage":100},{"name":"24_TO_48_HOURS","minimum_hours_before":24,"refund_percentage":75},{"name":"6_TO_24_HOURS","minimum_hours_before":6,"refund_percentage":50},{"name":"LESS_THAN_6_HOURS","minimum_hours_before":0,"refund_percentage":0}]}' 
 
 Outputs:
 

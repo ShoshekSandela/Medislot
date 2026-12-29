@@ -159,6 +159,9 @@ Resources:
         - AttributeName: slotTime
           KeyType: RANGE
 
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
       SSESpecification:
         SSEEnabled: true
 
@@ -193,6 +196,9 @@ Resources:
 
         AttributeName: expiresAt
         Enabled: true
+
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
 
       SSESpecification:
         SSEEnabled: true
@@ -251,6 +257,9 @@ Resources:
           Projection:
             ProjectionType: ALL
 
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
       SSESpecification:
         SSEEnabled: true
 
@@ -307,6 +316,9 @@ Resources:
         AttributeName: expiresAt
         Enabled: true
 
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
       SSESpecification:
         SSEEnabled: true
 
@@ -342,6 +354,9 @@ Resources:
         AttributeName: expiresAt
         Enabled: true
 
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
       SSESpecification:
         SSEEnabled: true
 
@@ -351,35 +366,36 @@ Resources:
 
 
   # =========================================================
-  # DYNAMODB - DISPATCH LOG
+  # DYNAMODB - NOTIFICATION LOG
   # =========================================================
+  # Laid out like the waitlist table: who (recipient) + what and when
+  # (dispatchSortKey = appointment time#EVENT#reference#interval), with
+  # readable claimedAt/expiresAt. "ttl" (epoch seconds) drives automatic
+  # deletion, because DynamoDB TTL only works on a number. This table replaced
+  # the original single-key medislot-<env>-dispatch-log, which has been removed.
 
-  DispatchLogTable:
+  NotificationLogTable:
     Type: AWS::DynamoDB::Table
     Properties:
-
-      TableName: !Sub medislot-${Environment}-dispatch-log
-
+      TableName: !Sub medislot-${Environment}-notification-log
       BillingMode: PAY_PER_REQUEST
-
       AttributeDefinitions:
-
-        - AttributeName: dispatchId
+        - AttributeName: recipient
           AttributeType: S
-
+        - AttributeName: dispatchSortKey
+          AttributeType: S
       KeySchema:
-
-        - AttributeName: dispatchId
+        - AttributeName: recipient
           KeyType: HASH
-
+        - AttributeName: dispatchSortKey
+          KeyType: RANGE
       TimeToLiveSpecification:
-
-        AttributeName: expiresAt
+        AttributeName: ttl
         Enabled: true
-
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
       SSESpecification:
         SSEEnabled: true
-
       Tags:
         - Key: Project
           Value: MediSlot
@@ -477,9 +493,9 @@ Outputs:
     Value: !Ref AuthTokensTable
 
 
-  DispatchLogTableName:
-    Description: DynamoDB dispatch log table name
-    Value: !Ref DispatchLogTable
+  NotificationLogTableName:
+    Description: DynamoDB notification log table name
+    Value: !Ref NotificationLogTable
 
 
   ApplicationFilesBucketName:

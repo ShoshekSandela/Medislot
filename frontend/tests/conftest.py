@@ -37,7 +37,41 @@ def app(tmp_path, monkeypatch):
         if path.endswith("/doctors/9") and method == "GET":
             return FakeResponse(200, {"doctor_id": 9, "first_name": "Test", "hospitals": [], "specialisations": [], "consultation_types": []})
         if path.endswith("/doctors/9/slots") and method == "GET":
-            return FakeResponse(200, {"doctor_id": 9, "slots": [], "total_slots": 0})
+            return FakeResponse(200, {
+                "doctor_id": 9,
+                "slots": [{
+                    "slotId": "9#1#1#2099-12-01T10:00:00+05:30",
+                    "slotTime": "2099-12-01T10:00:00+05:30",
+                    "consultationTypeId": 1, "consultationFee": "500.00",
+                    "freeSeats": 1, "status": "AVAILABLE"
+                }],
+                "total_slots": 1
+            })
+        if path.endswith("/patients/me/waitlists") and method == "GET":
+            return FakeResponse(200, {"waitlists": []})
+        if path.endswith("/appointments/124") and method == "GET":
+            return FakeResponse(200, {"appointment": {
+                "appointment_id": 124, "doctor_id": 9, "consultation_type_id": 1,
+                "slot_id": "9#1#1#2099-12-02T10:00:00+05:30",
+                "start_at_ist": "2099-12-02T10:00:00+05:30",
+                "status": "CONFIRMED", "doctor_first_name": "Test", "reschedule_count": 2
+            }})
+        if path.endswith("/appointments/123") and method == "GET":
+            return FakeResponse(200, {"appointment": {
+                "appointment_id": 123, "doctor_id": 9, "consultation_type_id": 1,
+                "slot_id": "9#1#1#2099-12-02T10:00:00+05:30",
+                "start_at_ist": "2099-12-02T10:00:00+05:30",
+                "status": "CONFIRMED", "doctor_first_name": "Test"
+            }})
+        if path.endswith("/waitlist") and method in {"POST", "DELETE"}:
+            return FakeResponse(200, {"message": "Waitlist updated"})
+        if path.endswith("/appointments/123") and method == "PATCH":
+            return FakeResponse(202, {"message": "Reschedule started"})
+        if path.endswith("/appointments") and method == "POST":
+            return FakeResponse(201, {
+                "message": "Appointment booked successfully",
+                "appointment": {"appointment_id": 123, "status": "BOOKED"}
+            })
         if path.endswith("/auth/refresh"):
             return FakeResponse(200, {
                 "accessToken": "test-access-new", "refreshToken": "test-refresh",

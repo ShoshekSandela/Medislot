@@ -2,7 +2,7 @@ from flask import (
 
     Blueprint, render_template, request, redirect, url_for,
 
-    flash, session, current_app, abort
+    flash, session, current_app, abort, jsonify
 
 )
 
@@ -27,6 +27,7 @@ from ..api_client import (
 )
 
 from ..auth import doctor_required, login_session, clear_session
+from .. import dashboard_metrics
 
 from ..formatters import *
 
@@ -51,6 +52,32 @@ ALLOWED = {
     "image/webp": "webp"
 
 }
+
+
+
+
+def booked_count_value(value):
+    """Safely read current numeric and legacy Map/List slot counters."""
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (int, float)):
+        return max(0, int(value))
+    if isinstance(value, dict):
+        for key in ("count", "booked", "bookedCount", "booked_count", "total"):
+            if key in value:
+                return booked_count_value(value[key])
+        for key in ("appointments", "bookings", "appointmentIds", "bookingIds"):
+            if key in value:
+                return booked_count_value(value[key])
+        return len(value)
+    if isinstance(value, (list, tuple, set)):
+        return len(value)
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
 
 
 
@@ -519,7 +546,7 @@ def dashboard():
 
     booked = sum(
 
-        int(x.get("bookedCount", 0) or 0)
+        booked_count_value(x.get("bookedCount", 0))
 
         for x in slots
 
@@ -543,7 +570,7 @@ def dashboard():
 
             a for a in appts
 
-            if a.get("status") == "BOOKED"
+            if a.get("status") in {"BOOKED", "CONFIRMED"}
 
             and (
 
@@ -667,6 +694,16 @@ def dashboard():
 
 
 
+    # Extra metrics are optional: if the endpoint is unavailable (for example
+    # the backend is not deployed yet) the new cards are hidden and nothing
+    # else on the overview changes.
+    try:
+        practice_metrics = dashboard_metrics.doctor_overview(get("/doctors/metrics"))
+    except APIError:
+        practice_metrics = None
+    except Exception:
+        current_app.logger.exception("Doctor overview metrics failed")
+        practice_metrics = None
     return page(
 
         "Overview",
@@ -674,6 +711,8 @@ def dashboard():
         "dashboard",
 
         stats=stats,
+        practice_metrics=practice_metrics,
+        today_blocks=dashboard_metrics.today_strip(slots) if schedule_data is not None else [],
 
         next_patient=upcoming[0] if upcoming else None,
 
@@ -1009,7 +1048,8 @@ def consultation_types():
 
         name = f.get("type_name", "").strip()
 
-        camp = name == "Health Camp Session"
+        # Same rule as the doctor Lambda: case-insensitive, whitespace-normalised.
+        camp = " ".join(name.split()).lower() == "health camp session"
 
 
 
@@ -1044,9 +1084,12 @@ def consultation_types():
 
 
 
-            if not camp:
+            if not camp and capacity != 1:
 
-                capacity = 1
+                raise ValueError(
+                    "Capacity above 1 is only allowed for the type named "
+                    "\"Health Camp Session\". Rename the type or set capacity to 1."
+                )
 
 
 
@@ -1399,6 +1442,126 @@ def delete_availability(ident):
 
 
 
+
+
+@bp.get("/blackouts/conflicts")
+@doctor_required
+def blackout_conflicts():
+    """Return active appointments overlapping a proposed blackout window."""
+    start_at = request.args.get("start_at_ist", "").strip()
+    end_at = request.args.get("end_at_ist", "").strip()
+    if not start_at or not end_at:
+        return jsonify({"message": "Start and end date/time are required."}), 400
+    def parse_ist(value):
+        if not value:
+            return None
+        try:
+            parsed = value if isinstance(value, datetime) else datetime.fromisoformat(
+                str(value).replace("Z", "+00:00")
+            )
+            if parsed.tzinfo is not None:
+                parsed = parsed.astimezone(ZoneInfo("Asia/Kolkata")).replace(tzinfo=None)
+            return parsed
+        except (TypeError, ValueError):
+            return None
+
+    blackout_start = parse_ist(start_at)
+    blackout_end = parse_ist(end_at)
+    if not blackout_start or not blackout_end or blackout_end <= blackout_start:
+        return jsonify({"message": "Enter a valid blackout date and time range."}), 400
+
+    try:
+        # Use the same appointments endpoint already used by the doctor's
+        # Appointments page. The /doctors/blackouts endpoint only lists saved
+        # blackouts; it does not accept a proposed time range for conflict lookup.
+        result = get("/appointments")
+        appointments = result.get("appointments", []) if isinstance(result, dict) else []
+        conflicts = []
+        for appointment in appointments if isinstance(appointments, list) else []:
+            status = str(appointment.get("status") or "").upper()
+            if status not in {"BOOKED", "CONFIRMED"}:
+                continue
+            appointment_start = parse_ist(
+                appointment.get("start_at_ist") or appointment.get("startAtIst")
+            )
+            appointment_end = parse_ist(
+                appointment.get("end_at_ist") or appointment.get("endAtIst")
+            )
+            if not appointment_start or not appointment_end:
+                continue
+            if appointment_start < blackout_end and appointment_end > blackout_start:
+                first = str(appointment.get("patient_first_name") or "").strip()
+                last = str(appointment.get("patient_last_name") or "").strip()
+                duration = max(0, int((appointment_end - appointment_start).total_seconds() // 60))
+                conflicts.append({
+                    "appointment_id": appointment.get("appointment_id"),
+                    "patient_name": (first + " " + last).strip() or "Patient",
+                    "start_at_ist": appointment_start.isoformat(sep=" "),
+                    "end_at_ist": appointment_end.isoformat(sep=" "),
+                    "consultation_type": appointment.get("consultation_type") or "Consultation",
+                    "duration_minutes": duration,
+                    "status": "CONFIRMED" if status == "BOOKED" else status,
+                })
+        conflicts.sort(key=lambda item: item["start_at_ist"])
+        return jsonify({"conflicts": conflicts})
+    except APIError as exc:
+        return jsonify({"message": exc.message, "conflicts": []}), 502
+
+
+def _slot_closure_note(cancellation):
+    """Extra flash text when a doctor cancel also closed the slot and its waitlist."""
+    if not isinstance(cancellation, dict) or not cancellation.get("slot_cancelled"):
+        return ""
+    note = ""
+    others = int(cancellation.get("cancelled_appointments") or 1) - 1
+    if others > 0:
+        note += f" {others} other appointment(s) in the same slot were also cancelled."
+    cleanup = cancellation.get("waitlist_cleanup") or {}
+    removed = int(cleanup.get("removed_waitlists") or 0) if isinstance(cleanup, dict) else 0
+    if removed:
+        note += f" {removed} waitlisted patient(s) were removed and notified."
+    return note
+
+
+@bp.post("/blackouts/conflicts/<int:appointment_id>/cancel")
+@doctor_required
+def cancel_blackout_conflict(appointment_id):
+    """Cancel a conflicting appointment through the existing booking API."""
+    try:
+        # The time is being blacked out, so the whole slot closes and its waitlist
+        # is cancelled (and notified) rather than offered the freed seat.
+        result = post(f"/appointments/{appointment_id}/cancel", {"reason": "BLACKOUT"})
+        cancellation = result.get("cancellation", {}) if isinstance(result, dict) else {}
+        refund_amount = cancellation.get("refund_amount")
+        refund_percentage = cancellation.get("refund_percentage")
+        message = "Appointment cancelled successfully."
+        if refund_amount is not None:
+            message += f" Refund recorded: ₹{refund_amount}"
+            if refund_percentage is not None:
+                message += f" ({refund_percentage}%)."
+            else:
+                message += "."
+        message += _slot_closure_note(cancellation)
+        if request.accept_mimetypes.best == "application/json":
+            return jsonify({"success": True, "message": message}), 200
+        flash(message, "success")
+    except APIError as exc:
+        message = getattr(exc, "message", str(exc))
+        if request.accept_mimetypes.best == "application/json":
+            status = getattr(exc, "status", 502)
+            try:
+                status = int(status)
+            except (TypeError, ValueError):
+                status = 502
+            if status < 400 or status > 599:
+                status = 502
+            return jsonify({"success": False, "message": message}), status
+        flash(message, "error")
+    return redirect(url_for(
+        "doctor.blackouts",
+        start_date=request.form.get("start_date", ""),
+        end_date=request.form.get("end_date", ""),
+    ))
 
 @bp.route("/blackouts", methods=["GET", "POST"])
 
@@ -1943,6 +2106,26 @@ def schedule():
 
         blackouts = data.get("blackouts") or []
 
+        rds_appointments = data.get("appointments") or []
+
+        # Build a slot_id -> confirmed booking count from RDS.
+        # RDS is the system of record: a cancellation is reflected here
+        # immediately, while DynamoDB bookedCount is updated by a separate
+        # transaction that may lag. Using this count ensures the schedule
+        # always shows the true number of live BOOKED seats, so a slot freed
+        # by patient cancellation shows as Open rather than "Fully booked".
+        rds_booked_by_slot = {}
+
+        for appt in rds_appointments:
+
+            sid = str(appt.get("slot_id") or "")
+            if sid:
+                rds_booked_by_slot[sid] = rds_booked_by_slot.get(sid, 0) + 1
+            start_value = appt.get("start_at_ist")
+            if start_value:
+                start_key = str(start_value)[:19].replace(" ", "T")
+                rds_booked_by_slot[start_key] = rds_booked_by_slot.get(start_key, 0) + 1
+
 
 
         combined = []
@@ -1988,13 +2171,22 @@ def schedule():
 
             )
 
-
-
-            booked = int(
-
-                slot.get("bookedCount", 0) or 0
-
+            # DynamoDB is the seat-allocation authority. The booking Lambda
+            # reserves/releases seats there with seatRevision CAS, so the
+            # doctor dashboard must display the same counter used by patients
+            # and by the booking endpoint. RDS appointments are retained for
+            # patient details, but must not overwrite the atomic seat counter.
+            slot_id_key = str(slot.get("slotId") or "")
+            slot_time_key = str(slot.get("slotTime") or slot_start or "")[:19].replace(" ", "T")
+            dynamodb_booked = booked_count_value(slot.get("bookedCount", 0))
+            rds_booked = rds_booked_by_slot.get(
+                slot_id_key,
+                rds_booked_by_slot.get(slot_time_key, 0),
             )
+            slot["capacitySyncPending"] = dynamodb_booked != rds_booked
+            slot["rdsBookedCount"] = rds_booked
+            booked = dynamodb_booked
+            slot["bookedCount"] = booked
 
 
 
@@ -2020,7 +2212,9 @@ def schedule():
 
                     "start_time",
 
-                    "start"
+                    "start",
+
+                    "start_at_ist"
 
                 )
 
@@ -2034,7 +2228,9 @@ def schedule():
 
                     "end_time",
 
-                    "end"
+                    "end",
+
+                    "end_at_ist"
 
                 )
 
@@ -2064,13 +2260,22 @@ def schedule():
 
             slot["isBlackout"] = bool(
 
-                overlapping_blackout
+                slot.get("isBlackout") is True or overlapping_blackout
 
             )
 
 
 
-            if overlapping_blackout:
+            if str(slot.get("status", "")).upper() in {
+                "SLOT_CANCELLED_BY_DOCTOR", "CANCELLED"
+            }:
+                slot["status"] = "SLOT_CANCELLED_BY_DOCTOR"
+
+            elif slot.get("isBlackout"):
+
+                slot["status"] = "BLACKOUT"
+
+            elif overlapping_blackout:
 
                 slot["status"] = "BLACKOUT"
 
@@ -2136,6 +2341,8 @@ def schedule():
 
                 or blackout.get("start")
 
+                or blackout.get("start_at_ist")
+
             )
 
 
@@ -2147,6 +2354,8 @@ def schedule():
                 or blackout.get("end_time")
 
                 or blackout.get("end")
+
+                or blackout.get("end_at_ist")
 
             )
 
@@ -2168,7 +2377,9 @@ def schedule():
 
                     "start_time",
 
-                    "start"
+                    "start",
+
+                    "start_at_ist"
 
                 ) or time.min,
 
@@ -2196,15 +2407,10 @@ def schedule():
 
 
 
-    day_slots = (
-
-        day_data.get("slots", [])
-
-        if isinstance(day_data, dict)
-
-        else []
-
-    )
+    day_slots = [
+        item for item in schedule_items.get(day, [])
+        if item.get("itemType") == "SLOT"
+    ]
 
 
 
@@ -2232,11 +2438,7 @@ def schedule():
 
     for slot in day_slots:
 
-        booked = int(
-
-            slot.get("bookedCount", 0) or 0
-
-        )
+        booked = booked_count_value(slot.get("bookedCount", 0))
 
 
 
@@ -2248,7 +2450,12 @@ def schedule():
 
 
 
-        if slot.get("isBlackout", False):
+        if str(slot.get("status", "")).upper() in {
+            "SLOT_CANCELLED_BY_DOCTOR", "CANCELLED"
+        }:
+            blackout_slot_count += 1
+
+        elif slot.get("isBlackout", False):
 
             blackout_slot_count += 1
 
@@ -2275,6 +2482,8 @@ def schedule():
         view=view,
 
         day=day,
+
+        now_ist=datetime.now(ZoneInfo("Asia/Kolkata")).replace(tzinfo=None),
 
         dates=dates,
 
@@ -2309,17 +2518,141 @@ def schedule():
 
 
 @bp.get("/appointments")
-
 @doctor_required
-
 def appointments():
+    """Show the doctor's appointments grouped into Upcoming, Today, Cancelled and Refunds."""
+    view = (request.args.get("view") or "upcoming").strip().lower()
+    if view not in {"upcoming", "today", "completed", "no_show", "cancelled", "refunds"}:
+        view = "upcoming"
+
+    now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
+    today = now_ist.date().isoformat()
+    now_local = now_ist.replace(tzinfo=None)
+
+    def parse_appointment_datetime(value):
+        if not value:
+            return None
+        try:
+            parsed = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            if parsed.tzinfo is not None:
+                parsed = parsed.astimezone(ZoneInfo("Asia/Kolkata")).replace(tzinfo=None)
+            return parsed
+        except (TypeError, ValueError):
+            return None
+
+    try:
+        result = get("/appointments")
+        all_rows = result.get("appointments", []) if isinstance(result, dict) else []
+        if not isinstance(all_rows, list):
+            all_rows = []
+        load_error = None
+    except APIError as exc:
+        all_rows = []
+        load_error = exc.message
+        flash(exc.message, "error")
+
+    def row_status(row):
+        status = str(row.get("status") or "").upper()
+        if status == "BOOKED":
+            return "CONFIRMED"
+        return status
+
+    def row_start(row):
+        return parse_appointment_datetime(row.get("start_at_ist") or row.get("startAtIst"))
+
+    def row_end(row):
+        return parse_appointment_datetime(row.get("end_at_ist") or row.get("endAtIst"))
+
+    for row in all_rows:
+        status = row_status(row)
+        start_at = row_start(row)
+        end_at = row_end(row)
+        row["_display_status"] = status
+        row["_start_at"] = start_at
+        row["_date"] = start_at.date().isoformat() if start_at else ""
+        row["_can_mark_outcome"] = (
+            status == "CONFIRMED"
+            and start_at is not None
+            and start_at <= now_local
+        )
+
+    if view == "upcoming":
+        rows = [
+            r for r in all_rows
+            if r["_display_status"] in {"BOOKED", "CONFIRMED"}
+            and r["_start_at"] is not None and r["_start_at"] > now_local
+        ]
+    elif view == "today":
+        rows = [
+            r for r in all_rows
+            if r["_date"] == today
+            and r["_display_status"] in {"BOOKED", "CONFIRMED", "COMPLETED", "NO_SHOW"}
+        ]
+    elif view == "completed":
+        rows = [r for r in all_rows if r["_display_status"] == "COMPLETED"]
+    elif view == "no_show":
+        rows = [r for r in all_rows if r["_display_status"] == "NO_SHOW"]
+    elif view == "cancelled":
+        rows = [r for r in all_rows if r["_display_status"].startswith("CANCELLED")]
+    else:
+        rows = []
+
+    refund_rows = []
+    refunds_error = None
+    if view == "refunds":
+        try:
+            refund_result = get("/appointments/refunds")
+            refund_rows = refund_result.get("refunds", []) if isinstance(refund_result, dict) else []
+            if not isinstance(refund_rows, list):
+                refund_rows = []
+        except APIError as exc:
+            refunds_error = exc.message
+            flash(exc.message, "error")
 
     return page(
-
-        "Appointments",
-
-        "appointments",
-
-        feature_enabled=False
-
+        "Appointments", "appointments",
+        appointments=rows, appointments_error=load_error,
+        appointment_view=view, appointment_today=today,
+        now_ist=now_local,
+        refund_rows=refund_rows, refunds_error=refunds_error,
     )
+
+
+@bp.post("/appointments/<int:appointment_id>/outcome")
+@doctor_required
+def appointment_outcome(appointment_id):
+    """Record the treating doctor's Completed or No Show decision."""
+    outcome = (request.form.get("outcome") or "").strip().upper()
+    if outcome not in {"COMPLETED", "NO_SHOW"}:
+        flash("Choose Completed or No Show.", "error")
+        return redirect(url_for("doctor.appointments", view="today"))
+    try:
+        post(f"/appointments/{appointment_id}/outcome", {"outcome": outcome})
+        flash(
+            "Appointment marked as Completed." if outcome == "COMPLETED"
+            else "Appointment marked as No Show.",
+            "success",
+        )
+    except APIError as exc:
+        flash(exc.message, "error")
+    return redirect(url_for("doctor.appointments", view="today"))
+
+
+@bp.post("/appointments/<int:appointment_id>/cancel")
+@doctor_required
+def cancel_appointment(appointment_id):
+    """Cancel one appointment and display the backend-calculated refund."""
+    try:
+        result = post(f"/appointments/{appointment_id}/cancel", {})
+        cancellation = result.get("cancellation", {}) if isinstance(result, dict) else {}
+        refund_amount = cancellation.get("refund_amount", "0.00")
+        refund_percentage = cancellation.get("refund_percentage", "100")
+        flash(
+            f"Appointment cancelled. Refund recorded: ₹{refund_amount} "
+            f"({refund_percentage}% of the consultation fee)."
+            + _slot_closure_note(cancellation),
+            "success",
+        )
+    except APIError as exc:
+        flash(exc.message, "error")
+    return redirect(url_for("doctor.appointments"))

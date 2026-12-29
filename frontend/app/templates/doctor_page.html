@@ -4,7 +4,30 @@
 .profile-photo-avatar .avatar-fallback{width:100%;height:100%;align-items:center;justify-content:center}
 </style>
 <div class="app-shell"><aside class="sidebar" id="sidebar"><a class="brand" href="{{ url_for('doctor.dashboard') }}"><span class="brand-mark">✚</span> MediSlot</a><div class="nav-label">WORKSPACE</div><nav><a class="{{ 'active' if active=='dashboard' else '' }}" href="{{ url_for('doctor.dashboard') }}">⌂ <span>Overview</span></a><a class="{{ 'active' if active=='schedule' else '' }}" href="{{ url_for('doctor.schedule') }}">▦ <span>Schedule</span></a><a class="{{ 'active' if active=='profile' else '' }}" href="{{ url_for('doctor.profile') }}">◉ <span>My profile</span></a><a class="{{ 'active' if active=='types' else '' }}" href="{{ url_for('doctor.consultation_types') }}">▤ <span>Consultation types</span></a><a class="{{ 'active' if active=='availability' else '' }}" href="{{ url_for('doctor.availability') }}">◷ <span>Availability</span></a><a class="{{ 'active' if active=='blackouts' else '' }}" href="{{ url_for('doctor.blackouts') }}">▣ <span>Blackouts</span></a><a class="{{ 'active' if active=='appointments' else '' }}" href="{{ url_for('doctor.appointments') }}">♡ <span>Appointments</span></a></nav><div class="sidebar-bottom"><div class="secure-note">⌑ <span>Your workspace is private<br><small>Protected doctor access</small></span></div><form method="post" action="{{ url_for('doctor.logout') }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="nav-logout">↪ <span>Sign out</span></button></form></div></aside><main class="main-area"><header class="topbar"><button class="icon-button mobile-menu" aria-label="Open navigation" data-menu>☰</button><div class="breadcrumbs">Doctor workspace <span>/</span> {{ title }}</div><div class="top-actions"><button class="icon-button" data-theme-toggle aria-label="Toggle theme">◐</button><div class="user-chip"><div class="avatar small profile-photo-avatar">{% set header_photo=session.get('profile',{}).get('profile_photo_display_url') %}{% if header_photo %}<img src="{{ header_photo }}" alt="Doctor profile photo" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';"><span class="avatar-fallback" style="display:none">{{ doctor_name[:1]|upper }}</span>{% else %}{{ doctor_name[:1]|upper }}{% endif %}</div><div><strong>{{ doctor_name }}</strong><small>{{ profile_status }}</small></div></div></div></header><div class="content"><div class="page-heading"><div><span class="eyebrow">DOCTOR</span><h1>{{ title }}</h1><p>{% if active=='availability' or active=='blackouts' or active=='schedule' %}All times IST · Asia/Kolkata{% else %}Manage your MediSlot workspace{% endif %}</p></div></div>
-{% if active=='dashboard' %}<div class="stat-grid">{% for stat in stats %}<article class="panel stat-card"><span>{{ stat.label }}</span><strong>{{ stat.value }}</strong><small>{{ stat.note }}</small></article>{% endfor %}</div><div class="dashboard-grid"><section class="panel"><h2>Next upcoming patient</h2>{% if next_patient %}<div class="next-patient"><div class="avatar large">{{ next_patient.patient_first_name[:1]|upper }}{{ next_patient.patient_last_name[:1]|upper }}</div><div><strong>{{ next_patient.patient_first_name }} {{ next_patient.patient_last_name }}</strong><p class="muted">{{ next_patient.start_at_ist }} · {{ next_patient.patient_phone or 'Phone unavailable' }}</p></div></div>{% else %}<p class="muted">No upcoming booked patient in today's schedule.</p>{% endif %}</section><section class="panel"><h2>Practice snapshot</h2><p>Active availability windows: <strong>{{ active_windows if active_windows is not none else 'Unavailable' }}</strong></p><p>Next blackout: <strong>{{ next_blackout or 'None scheduled' }}</strong></p><a class="btn secondary small-btn" href="{{ url_for('doctor.availability') }}">Manage availability</a></section></div>{% if overview_errors %}<div class="error-card">Some overview data could not be loaded: {{ overview_errors|join('; ') }}</div>{% endif %}{% elif active=='profile' %}
+{% if active=='dashboard' %}<div class="stat-grid">{% for stat in stats %}<article class="panel stat-card"><span>{{ stat.label }}</span><strong>{{ stat.value }}</strong><small>{{ stat.note }}</small></article>{% endfor %}</div><div class="dashboard-grid"><section class="panel"><h2>Next upcoming patient</h2>{% if next_patient %}<div class="next-patient"><div class="avatar large">{{ next_patient.patient_first_name[:1]|upper }}{{ next_patient.patient_last_name[:1]|upper }}</div><div><strong>{{ next_patient.patient_first_name }} {{ next_patient.patient_last_name }}</strong><p class="muted">{{ next_patient.start_at_ist }} · {{ next_patient.patient_phone or 'Phone unavailable' }}</p></div></div>{% else %}<p class="muted">No upcoming booked patient in today's schedule.</p>{% endif %}</section><section class="panel"><h2>Practice snapshot</h2><p>Active availability windows: <strong>{{ active_windows if active_windows is not none else 'Unavailable' }}</strong></p><p>Next blackout: <strong>{{ next_blackout or 'None scheduled' }}</strong></p><a class="btn secondary small-btn" href="{{ url_for('doctor.availability') }}">Manage availability</a></section></div>
+{% set pm = practice_metrics %}{% if pm %}
+<style>.pm-grid{margin-top:17px}.pm-card-head{display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap}.pm-line{display:flex;justify-content:space-between;gap:12px;font-size:13px;padding:7px 0;border-bottom:1px solid var(--line)}.pm-line:last-child{border-bottom:0}.pm-total{font-weight:700}.pm-weeks{display:flex;align-items:flex-end;gap:12px;height:110px;margin-top:12px}.pm-week{flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:5px;height:100%;font-size:11px;color:var(--muted)}.pm-week span{width:100%;min-height:2px;border-radius:5px 5px 0 0;background:var(--primary)}.pm-warn{color:#c98a1b!important}.pm-strip{display:grid;grid-template-columns:repeat(auto-fill,minmax(64px,1fr));gap:6px;margin-top:10px}.pm-slot{border-radius:8px;padding:7px 6px;font-size:11px;text-align:center;display:grid;gap:2px;background:var(--surface2);color:var(--muted)}.pm-slot strong{font-size:12px;color:var(--text)}.pm-slot.full{background:var(--accent);color:var(--primary2)}.pm-slot.partial{background:var(--accent);color:var(--primary2);opacity:.8}.pm-slot.blocked{background:rgba(181,71,71,.12);color:var(--danger)}</style>
+<div class="stat-grid pm-grid">
+{% if pm.revenue %}<article class="panel stat-card"><span>Revenue · {{ pm.revenue.month_label }}</span><strong>{{ pm.revenue.net }}</strong><small>Last month: {{ pm.revenue.previous }}</small></article>{% endif %}
+{% if pm.utilisation %}{% set tw = pm.utilisation.this_week %}<article class="panel stat-card"><span>This week</span><strong>{{ (tw.percent ~ '%') if tw.percent is not none else '—' }}</strong><small>{{ tw.booked }} of {{ tw.capacity }} seats{% if pm.utilisation.last_week.percent is not none %} · last week {{ pm.utilisation.last_week.percent }}%{% endif %}</small></article>{% endif %}
+{% if pm.no_show %}<article class="panel stat-card"><span>No-show rate</span><strong>{{ (pm.no_show.rate_percent ~ '%') if pm.no_show.rate_percent is not none else '—' }}</strong><small>Last 30 days · {{ pm.no_show.no_shows }} of {{ pm.no_show.no_shows + pm.no_show.attended }} visits</small></article>{% endif %}
+{% if pm.outcomes_to_record is defined %}<article class="panel stat-card"><span>Outcomes to record</span><strong class="{{ 'pm-warn' if pm.outcomes_to_record else '' }}">{{ pm.outcomes_to_record }}</strong><small>{% if pm.outcomes_to_record %}<a href="{{ url_for('doctor.appointments') }}">Past visits not marked</a>{% else %}All past visits marked{% endif %}</small></article>{% endif %}
+</div>
+{% if today_blocks %}<section class="panel pm-grid"><div class="pm-card-head"><h2>Today at a glance</h2><small class="muted">Free · booked · blocked</small></div><div class="pm-strip">{% for b in today_blocks %}<div class="pm-slot {{ b.state }}"><strong>{{ b.time }}</strong>{{ b.note }}</div>{% endfor %}</div></section>{% endif %}
+<div class="dashboard-grid">
+{% if pm.revenue %}{% set rv = pm.revenue %}<section class="panel"><div class="pm-card-head"><h2>Revenue · {{ rv.month_label }}</h2><small class="muted">{{ pm.basis }}</small></div>
+<div class="pm-line"><span>Completed visits ({{ rv.completed_count }})</span><span>{{ rv.completed }}</span></div>
+<div class="pm-line"><span>No-shows, fee kept ({{ rv.no_show_count }})</span><span>{{ rv.no_show }}</span></div>
+<div class="pm-line"><span>Kept from patient cancellations ({{ rv.kept_count }})</span><span>{{ rv.kept }}</span></div>
+<div class="pm-line pm-total"><span>Net revenue</span><span>{{ rv.net }}</span></div>
+<p class="muted">Refunded this month: {{ rv.refunded }} · not counted above</p></section>
+<section class="panel"><div class="pm-card-head"><h2>Revenue trend</h2><small class="muted">Last 4 weeks</small></div>
+<div class="pm-weeks" role="img" aria-label="Weekly net revenue: {% for w in rv.weekly %}{{ w.label }} {{ w.amount }}{{ ', ' if not loop.last }}{% endfor %}">{% for w in rv.weekly %}<div class="pm-week" title="{{ w.amount }}"><small>{{ w.amount }}</small><span style="height:{{ w.height }}%"></span>{{ w.label }}</div>{% endfor %}</div>
+<p class="muted">Booked ahead: {{ rv.ahead }} across {{ rv.ahead_count }} upcoming visit{{ '' if rv.ahead_count == 1 else 's' }}</p></section>{% endif %}
+{% if pm.cancellations %}<section class="panel"><h2>Cancellations · last 30 days</h2><p>By patients: <strong>{{ pm.cancellations.by_patients }}</strong> · by you: <strong>{{ pm.cancellations.by_doctor }}</strong></p><p class="muted">Refunds issued: {{ pm.cancellations.refunded }}</p></section>{% endif %}
+{% if pm.waitlist_demand %}{% set wd = pm.waitlist_demand %}<section class="panel"><h2>Waitlist demand</h2>{% if wd.patients_waiting %}<p><strong>{{ wd.patients_waiting }}</strong> patient{{ '' if wd.patients_waiting == 1 else 's' }} waiting across {{ wd.full_slots }} full slot{{ '' if wd.full_slots == 1 else 's' }} in the next {{ wd.days_ahead }} days</p>{% if wd.busiest_label %}<p class="muted">Busiest: {{ wd.busiest_label }} ({{ wd.busiest.waiting }} waiting)</p>{% endif %}<a class="btn secondary small-btn" href="{{ url_for('doctor.availability') }}">Add availability</a>{% else %}<p class="muted">No patients are waiting for your slots in the next {{ wd.days_ahead }} days.</p>{% endif %}</section>{% endif %}
+</div>
+{% endif %}{% if overview_errors %}<div class="error-card">Some overview data could not be loaded: {{ overview_errors|join('; ') }}</div>{% endif %}{% elif active=='profile' %}
 <style>
 .profile-photo-avatar{position:relative;overflow:hidden;padding:0}
 .profile-photo-avatar img{width:100%;height:100%;object-fit:cover;display:block;border-radius:50%}
@@ -102,9 +125,139 @@
   <div class="upload-row"><input type="file" name="photo" accept="image/jpeg,image/png,image/webp" required><button class="btn secondary">Upload photo</button></div>
  </form>
 </section>
-{% elif active=='types' %}<section class="toolbar"><p class="muted">Shared consultation catalog · not owned per doctor</p><button class="btn primary" data-modal-open="type-modal">＋ Add consultation type</button></section><div class="card-grid">{% for t in types %}<article class="panel type-card"><div class="card-top"><span class="status-pill {{ 'good' if as_bool(t.is_active) else 'muted-pill' }}">{{ 'Active' if as_bool(t.is_active) else 'Inactive' }}</span><span class="muted">#{{ t.consultation_type_id }}</span></div><h2>{{ t.type_name }}</h2><p class="muted">{{ t.description or 'No description' }}</p><div class="metric-row"><div><strong>{{ t.duration_minutes }} min</strong><small>Duration</small></div><div><strong>{{ money(t.consultation_fee) }}</strong><small>Fee</small></div><div><strong>{{ t.capacity }}</strong><small>Capacity</small></div></div><div class="card-actions"><button class="btn secondary small-btn" data-edit-type='{{ t|tojson }}'>Edit</button>{% if as_bool(t.is_active) %}<form method="post" action="{{ url_for('doctor.deactivate_type',ident=t.consultation_type_id) }}" data-confirm="Deactivate this consultation type?"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn danger-ghost small-btn">Deactivate</button></form>{% endif %}</div></article>{% else %}<div class="empty-state"><div class="empty-icon">▤</div><h3>No consultation types returned</h3><p>Check the API response or create a type if the catalog is empty.</p></div>{% endfor %}</div><dialog class="modal" id="type-modal"><form method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="consultation_type_id" id="type-id"><div class="modal-head"><h2 id="type-modal-title">New consultation type</h2><button type="button" class="icon-button" data-modal-close>×</button></div><label>Type name<input name="type_name" id="type-name" required></label><div class="field-row"><label>Duration (minutes)<input type="number" name="duration_minutes" id="type-duration" min="1" max="120" required></label><label>Fee (₹)<input type="number" name="consultation_fee" id="type-fee" min="0" max="9000" step="0.01" required></label></div><label id="capacity-wrap">Capacity<input type="number" name="capacity" id="type-capacity" min="1" value="1"></label><label>Description<textarea name="description" id="type-description"></textarea></label><label class="check-label"><input type="checkbox" name="is_active" id="type-active" checked> Active</label><div class="modal-actions"><button type="button" class="btn secondary" data-modal-close>Cancel</button><button class="btn primary">Save type</button></div></form></dialog>
+{% elif active=='types' %}<section class="toolbar"><p class="muted">Shared consultation catalog · not owned per doctor</p><button class="btn primary" data-modal-open="type-modal">＋ Add consultation type</button></section><div class="card-grid">{% for t in types %}<article class="panel type-card"><div class="card-top"><span class="status-pill {{ 'good' if as_bool(t.is_active) else 'muted-pill' }}">{{ 'Active' if as_bool(t.is_active) else 'Inactive' }}</span><span class="muted">#{{ t.consultation_type_id }}</span></div><h2>{{ t.type_name }}</h2><p class="muted">{{ t.description or 'No description' }}</p><div class="metric-row"><div><strong>{{ t.duration_minutes }} min</strong><small>Duration</small></div><div><strong>{{ money(t.consultation_fee) }}</strong><small>Fee</small></div><div><strong>{{ t.capacity }}</strong><small>Capacity</small></div></div><div class="card-actions"><button class="btn secondary small-btn" data-edit-type='{{ t|tojson }}'>Edit</button>{% if as_bool(t.is_active) %}<form method="post" action="{{ url_for('doctor.deactivate_type',ident=t.consultation_type_id) }}" data-confirm="Deactivate this consultation type?"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn danger-ghost small-btn">Deactivate</button></form>{% endif %}</div></article>{% else %}<div class="empty-state"><div class="empty-icon">▤</div><h3>No consultation types returned</h3><p>Check the API response or create a type if the catalog is empty.</p></div>{% endfor %}</div><dialog class="modal" id="type-modal"><form method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="consultation_type_id" id="type-id"><div class="modal-head"><h2 id="type-modal-title">New consultation type</h2><button type="button" class="icon-button" data-modal-close>×</button></div><label>Type name<input name="type_name" id="type-name" required></label><div class="field-row"><label>Duration (minutes)<input type="number" name="duration_minutes" id="type-duration" min="1" max="120" required></label><label>Fee (₹)<input type="number" name="consultation_fee" id="type-fee" min="0" max="9000" step="0.01" required></label></div><label id="capacity-wrap">Default capacity (2–10 for Health Camp)<input type="number" name="capacity" id="type-capacity" min="1" max="10" step="1" value="1" required><small class="muted capacity-hint" id="capacity-hint">Patients per slot. Standard consultations use 1; 2–10 is allowed for “Health Camp Session”.</small></label><label>Description<textarea name="description" id="type-description"></textarea></label><label class="check-label"><input type="checkbox" name="is_active" id="type-active" checked> Active</label><div class="modal-actions"><button type="button" class="btn secondary" data-modal-close>Cancel</button><button class="btn primary">Save type</button></div></form></dialog>
 {% elif active=='availability' %}<div class="toolbar"><p class="muted">Weekly windows · Sunday is day 0</p><button class="btn primary" data-modal-open="availability-modal">＋ Add window</button></div><div class="week-grid">{% for day in days %}<section class="week-day"><h3>{{ day[:3] }}</h3>{% for a in availability if a.day_of_week|int==loop.index0 %}{% set t=types|selectattr('consultation_type_id','equalto',a.consultation_type_id)|first %}<div class="availability-block"><strong>{{ t.type_name if t else 'Type #'~a.consultation_type_id }}</strong><span>{{ time_display(a.start_time) }} – {{ time_display(a.end_time) }}</span><small>{{ a.hospital_name or 'Assigned hospital' }}{% if a.branch_name %} · {{ a.branch_name }}{% endif %} · {{ 'Active' if as_bool(a.is_active) else 'Inactive' }}</small><div class="inline-actions"><button type="button" class="text-button" data-edit-availability='{{ a|tojson }}'>Edit</button><form method="post" action="{{ url_for('doctor.delete_availability',ident=a.availability_id) }}" data-confirm="Delete this availability window?"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="text-button danger-text">Delete</button></form></div></div>{% else %}<p class="day-empty">No windows</p>{% endfor %}</section>{% endfor %}</div><dialog class="modal" id="availability-modal"><form method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="availability_id" id="availability-id"><div class="modal-head"><h2 id="availability-modal-title">Add availability window</h2><button type="button" class="icon-button" data-modal-close>×</button></div><p class="muted">Availability will be created for your assigned hospital.</p><label>Consultation type<select name="consultation_type_id" required>{% for t in types if as_bool(t.is_active) %}<option value="{{ t.consultation_type_id }}">{{ t.type_name }}</option>{% endfor %}</select></label><label>Day<select name="day_of_week">{% for d in days %}<option value="{{ loop.index0 }}">{{ d }}</option>{% endfor %}</select></label><div class="field-row"><label>Start time<input type="time" name="start_time" required></label><label>End time<input type="time" name="end_time" required></label></div><div class="field-row"><label>Effective from<input type="date" name="effective_from" value="{{ today }}" required></label><label>Effective until (optional)<input type="date" name="effective_until"></label></div><label class="check-label"><input type="checkbox" name="is_active" checked> Active</label><div class="modal-actions"><button type="button" class="btn secondary" data-modal-close>Cancel</button><button class="btn primary">Save window</button></div></form></dialog>
-{% elif active=='blackouts' %}<section class="panel"><h2>Add blackout</h2><form method="post" class="form-grid"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><p class="muted">This blackout will apply to your assigned hospital.</p><label>Reason (optional)<input name="reason" maxlength="255"></label><label>Start date<input type="date" name="start_date" required></label><label>End date<input type="date" name="end_date"><small>For weekly repeats, this is the last date to include.</small></label><label class="check-label"><input type="checkbox" name="repeat_weekly"> Repeat every week on the start weekday</label><label class="check-label"><input type="checkbox" name="full_day" data-full-day> Full day(s)</label><div class="field-row time-fields"><label>Start time<input type="time" name="start_time" value="09:00"></label><label>End time<input type="time" name="end_time" value="17:00"></label></div><div class="form-actions"><button class="btn primary">Add blackout</button></div></form></section><div class="panel-list">{% for b in blackouts %}<article class="panel blackout-row {{ 'past' if b.end_at_ist < now_ist else '' }}"><div><h3>{{ b.reason or 'Unavailable' }}</h3><p>{{ b.start_at_ist }} → {{ b.end_at_ist }}</p><small>{{ b.hospital_name or 'Assigned hospital' }}{% if b.branch_name %} · {{ b.branch_name }}{% endif %}</small></div><form method="post" action="{{ url_for('doctor.delete_blackout',ident=b.blackout_id) }}" data-confirm="Delete this blackout?"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn danger-ghost small-btn">Delete</button></form></article>{% else %}<div class="empty-state"><div class="empty-icon">▣</div><h3>No blackouts scheduled</h3><p>Add a blackout to suppress generated slots during time away.</p></div>{% endfor %}</div>
+{% elif active=='blackouts' %}
+<section class="panel blackout-form-panel">
+ <h2>Add blackout</h2>
+ <form method="post" class="form-grid" id="blackout-form">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <p class="muted">This blackout will apply to your assigned hospital. Select dates and times to check for existing patient appointments.</p>
+  <label>Reason (optional)<input name="reason" maxlength="255"></label>
+  <label>Start date<input type="date" name="start_date" id="blackout-start-date" value="{{ request.args.get('start_date','') }}" required></label>
+  <label>End date<input type="date" name="end_date" id="blackout-end-date" value="{{ request.args.get('end_date','') }}"><small>For weekly repeats, this is the last date to include.</small></label>
+  <label class="check-label"><input type="checkbox" name="repeat_weekly" id="blackout-repeat"> Repeat every week on the start weekday</label>
+  <label class="check-label"><input type="checkbox" name="full_day" id="blackout-full-day" data-full-day> Full day(s)</label>
+  <div class="field-row time-fields" id="blackout-time-fields">
+   <label>Start time<input type="time" name="start_time" id="blackout-start-time" value="09:00"></label>
+   <label>End time<input type="time" name="end_time" id="blackout-end-time" value="17:00"></label>
+  </div>
+  <div id="blackout-conflicts" class="blackout-conflicts" hidden aria-live="polite"></div>
+  <div class="form-actions"><button class="btn primary" id="blackout-submit" disabled>Add blackout</button></div>
+ </form>
+</section>
+<div class="panel-list">{% for b in blackouts %}<article class="panel blackout-row {{ 'past' if b.end_at_ist < now_ist else '' }}"><div><h3>{{ b.reason or 'Unavailable' }}</h3><p>{{ b.start_at_ist }} → {{ b.end_at_ist }}</p><small>{{ b.hospital_name or 'Assigned hospital' }}{% if b.branch_name %} · {{ b.branch_name }}{% endif %}</small></div><form method="post" action="{{ url_for('doctor.delete_blackout',ident=b.blackout_id) }}" data-confirm="Delete this blackout?"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn danger-ghost small-btn">Delete</button></form></article>{% else %}<div class="empty-state"><div class="empty-icon">▣</div><h3>No blackouts scheduled</h3><p>Add a blackout to suppress generated slots during time away.</p></div>{% endfor %}</div>
+<style>
+.blackout-conflicts{margin-top:18px;border:1px solid #d99a35;border-radius:14px;padding:16px;background:rgba(217,154,53,.10)}
+.blackout-conflicts.is-clear{border-color:#299b78;background:rgba(41,155,120,.09)}
+.blackout-action-success{color:#8fe0b7;font-weight:700}
+.blackout-conflicts h3{margin:0 0 6px}.blackout-conflicts p{margin:4px 0 12px;color:var(--muted,#9db0bd)}
+.blackout-conflict-table{width:100%;border-collapse:collapse;min-width:720px}.blackout-conflict-table th,.blackout-conflict-table td{padding:11px 10px;text-align:left;border-bottom:1px solid rgba(255,255,255,.10);vertical-align:middle}
+.blackout-conflict-wrap{overflow-x:auto}.blackout-conflict-actions{display:flex;gap:8px;align-items:center}.blackout-conflict-actions form{margin:0}
+.blackout-conflict-actions .btn{white-space:nowrap}.blackout-conflict-status{display:inline-block;border-radius:20px;padding:5px 10px;background:rgba(55,160,110,.2);color:#a7e6c2;font-size:.78rem;font-weight:700}
+</style>
+<script>
+(() => {
+ const form=document.getElementById('blackout-form');
+ if(!form) return;
+ const startDate=document.getElementById('blackout-start-date');
+ const endDate=document.getElementById('blackout-end-date');
+ const startTime=document.getElementById('blackout-start-time');
+ const endTime=document.getElementById('blackout-end-time');
+ const fullDay=document.getElementById('blackout-full-day');
+ const repeat=document.getElementById('blackout-repeat');
+ const timeFields=document.getElementById('blackout-time-fields');
+ const panel=document.getElementById('blackout-conflicts');
+ const submit=document.getElementById('blackout-submit');
+ const csrf=form.querySelector('[name="csrf_token"]').value;
+ let requestNumber=0;
+ const escapeHtml=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+ const fmtDate=value=>value?value.slice(0,10):'';
+ const fmtTime=value=>{if(!value)return '';const d=new Date(String(value).replace(' ','T')+'+05:30');return d.toLocaleTimeString('en-IN',{hour:'2-digit',minute:'2-digit',hour12:true,timeZone:'Asia/Kolkata'});};
+ const windowFor=(day,isFull)=>{
+   const next=new Date(day+'T00:00:00'); next.setDate(next.getDate()+1);
+   const nextDay=next.getFullYear()+'-'+String(next.getMonth()+1).padStart(2,'0')+'-'+String(next.getDate()).padStart(2,'0');
+   return {start:day+' '+(isFull?'00:00:00':startTime.value+':00'),end:(isFull?nextDay+' 00:00:00':day+' '+endTime.value+':00')};
+ };
+ async function fetchConflicts(start,end){
+   const params=new URLSearchParams({start_at_ist:start,end_at_ist:end});
+   const response=await fetch('{{ url_for("doctor.blackout_conflicts") }}?'+params.toString(),{headers:{'Accept':'application/json'}});
+   if(!response.ok) throw new Error('Could not check appointments. Please try again.');
+   return (await response.json()).conflicts||[];
+ }
+ function render(conflicts,loading=false,error=''){
+   if(loading){panel.hidden=false;panel.className='blackout-conflicts';panel.innerHTML='<strong>Checking appointments…</strong>';submit.disabled=true;return;}
+   panel.hidden=false;
+   if(error){panel.className='blackout-conflicts';panel.innerHTML='<strong>Unable to verify conflicts</strong><p>'+escapeHtml(error)+'</p>';submit.disabled=true;return;}
+   if(conflicts.length===0){
+     panel.className='blackout-conflicts is-clear';
+     panel.innerHTML='<h3>✓ No conflicting appointments</h3><p>'+escapeHtml(actionNotice||'No active patient bookings overlap this blackout period. You can add the blackout.')+'</p>';
+     submit.disabled=false;return;
+   }
+   panel.className='blackout-conflicts';
+   panel.innerHTML=(actionNotice?'<p class=\"blackout-action-success\">✓ '+escapeHtml(actionNotice)+'</p>':'')+'<h3>⚠ '+conflicts.length+' appointment(s) conflict with this time</h3><p>Cancel these appointments before adding the blackout. The blackout will remain blocked until every conflict is resolved.</p><div class="blackout-conflict-wrap"><table class="blackout-conflict-table"><thead><tr><th>Appointment</th><th>Patient</th><th>Date &amp; time</th><th>Consultation</th><th>Status</th><th>Action</th></tr></thead><tbody>'+
+    conflicts.map(a=>'<tr><td>#'+escapeHtml(a.appointment_id)+'</td><td>'+escapeHtml(a.patient_name||'Patient')+'</td><td>'+escapeHtml(fmtDate(a.start_at_ist))+'<br>'+escapeHtml(fmtTime(a.start_at_ist))+' – '+escapeHtml(fmtTime(a.end_at_ist))+' IST</td><td>'+escapeHtml(a.consultation_type||'Consultation')+'<br><small>'+escapeHtml(a.duration_minutes||'')+' min</small></td><td><span class="blackout-conflict-status">'+escapeHtml(a.status)+'</span></td><td><div class="blackout-conflict-actions"><button class="btn danger-ghost small-btn" type="button" data-cancel-url="/doctor/blackouts/conflicts/'+encodeURIComponent(a.appointment_id)+'/cancel">Cancel appointment</button></div></td></tr>').join('')+
+    '</tbody></table></div>';
+   submit.disabled=true;
+ }
+ let actionNotice='';
+ panel.addEventListener('click',async event=>{
+   const button=event.target.closest('[data-cancel-url]');
+   if(!button) return;
+   if(!window.confirm('Cancel this appointment? Existing cancellation, seat-release and refund rules will apply.')) return;
+   button.disabled=true;
+   const originalText=button.textContent;
+   button.textContent='Cancelling…';
+   try{
+     const body=new URLSearchParams({csrf_token:csrf});
+     const response=await fetch(button.dataset.cancelUrl,{method:'POST',headers:{'Accept':'application/json','Content-Type':'application/x-www-form-urlencoded;charset=UTF-8'},body});
+     const payload=await response.json().catch(()=>({}));
+     if(!response.ok||payload.success===false) throw new Error(payload.message||'Cancellation failed. Please try again.');
+     actionNotice=payload.message||'Appointment cancelled successfully.';
+     await check();
+   }catch(error){
+     button.disabled=false;
+     button.textContent=originalText;
+     render([],false,error.message||'Cancellation failed.');
+   }
+ });
+ async function check(){
+   const id=++requestNumber;
+   if(!startDate.value){panel.hidden=true;submit.disabled=true;return;}
+   if(!fullDay.checked&&(!startTime.value||!endTime.value||endTime.value<=startTime.value)){
+     render([],false,'Enter a valid time range. End time must be later than start time.');return;
+   }
+   const endDay=endDate.value||startDate.value;
+   if(endDay<startDate.value){render([],false,'End date must be on or after the start date.');return;}
+   if((new Date(endDay+'T00:00:00')-new Date(startDate.value+'T00:00:00'))/86400000>90){render([],false,'Blackout date range cannot exceed 90 days.');return;}
+   render([],true);
+   try{
+     let all=[];
+     if(repeat.checked){
+       let day=new Date(startDate.value+'T00:00:00'),last=new Date(endDay+'T00:00:00');
+       while(day<=last){
+         const d=day.getFullYear()+'-'+String(day.getMonth()+1).padStart(2,'0')+'-'+String(day.getDate()).padStart(2,'0');
+         const w=windowFor(d,fullDay.checked);all=all.concat(await fetchConflicts(w.start,w.end));day.setDate(day.getDate()+7);
+       }
+     }else{
+       let w;
+       if(fullDay.checked){
+         const next=new Date(endDay+'T00:00:00');next.setDate(next.getDate()+1);
+         const nd=next.getFullYear()+'-'+String(next.getMonth()+1).padStart(2,'0')+'-'+String(next.getDate()).padStart(2,'0');
+         w={start:startDate.value+' 00:00:00',end:nd+' 00:00:00'};
+       }else w={start:startDate.value+' '+startTime.value+':00',end:endDay+' '+endTime.value+':00'};
+       all=await fetchConflicts(w.start,w.end);
+     }
+     if(id!==requestNumber)return;
+     const unique=new Map(all.map(a=>[String(a.appointment_id),a]));
+     render([...unique.values()]);
+   }catch(e){if(id===requestNumber)render([],false,e.message);}
+ }
+ [startDate,endDate,startTime,endTime,fullDay,repeat].forEach(el=>el.addEventListener('change',()=>{timeFields.hidden=fullDay.checked;check();}));
+ timeFields.hidden=fullDay.checked;
+ if(startDate.value) check();
+})();
+</script>
 {% elif active=='schedule' %}
 <section class="schedule-toolbar-panel">
  <div class="schedule-toolbar-top">
@@ -139,10 +292,12 @@
     {% set booked=s.bookedCount|int %}
     {% set capacity=s.capacity|int %}
     {% set blackout=s.isBlackout %}
-    <article class="week-slot {{ 'blackout' if blackout else ('slot-full' if capacity and booked>=capacity else ('slot-partial' if booked>0 else 'slot-open')) }}">
+    {% set doctor_cancelled=s.status=='SLOT_CANCELLED_BY_DOCTOR' %}
+    {% set sync_pending=false %}
+    <article class="week-slot {{ 'slot-cancelled' if doctor_cancelled else ('blackout' if blackout else ('slot-full' if capacity and booked>=capacity else ('slot-partial' if booked>0 else 'slot-open'))) }}">
      <strong>{{ time_display(s.slotTime[11:]) }} – {{ time_display(s.endTime[11:]) if s.endTime else '' }}</strong>
      <small>{{ type_map.get(s.consultationTypeId|string,{}).get('type_name','Consultation') }}</small>
-     <span>{{ 'Blackout' if blackout else ('Fully booked' if capacity and booked>=capacity else ('Partially booked' if booked>0 else 'Open')) }} · {{ booked }}/{{ capacity }}</span>
+     <span>{{ 'SLOT CANCELLED BY DOCTOR' if doctor_cancelled else ('Blackout' if blackout else ('Fully booked' if capacity and booked>=capacity else ('Partially booked' if booked>0 else 'Open'))) }} · {{ booked }}/{{ capacity }}</span>
     </article>
    {% else %}<p class="day-empty">No slots</p>{% endfor %}
    {% for b in sch.get('blackouts',[]) %}
@@ -153,7 +308,8 @@
 </div>
 {% else %}
 {% set sch=schedules.get(day,{}) %}
-{% set slots=sch.get('slots',[]) %}
+{% set day_items=schedule_items.get(day,[]) %}
+{% set slots=day_items|selectattr('itemType','equalto','SLOT')|list %}
 {% set appts=sch.get('appointments',[]) %}
 {% set blackouts=sch.get('blackouts',[]) %}
 <section class="schedule-day-panel">
@@ -163,8 +319,10 @@
    {% set booked=s.bookedCount|int %}
    {% set capacity=s.capacity|int %}
    {% set is_blackout=s.isBlackout %}
-   {% set status='Blackout' if is_blackout else ('Fully booked' if capacity and booked>=capacity else ('Partially booked' if booked>0 else 'Open')) %}
-   {% set status_class='blackout' if is_blackout else ('slot-full' if capacity and booked>=capacity else ('slot-partial' if booked>0 else 'slot-open')) %}
+   {% set doctor_cancelled=s.status=='SLOT_CANCELLED_BY_DOCTOR' %}
+   {% set sync_pending=false %}
+   {% set status='SLOT CANCELLED BY DOCTOR' if doctor_cancelled else ('Blackout' if is_blackout else ('Fully booked' if capacity and booked>=capacity else ('Partially booked' if booked>0 else 'Open'))) %}
+   {% set status_class='slot-cancelled' if doctor_cancelled else ('blackout' if is_blackout else ('slot-full' if capacity and booked>=capacity else ('slot-partial' if booked>0 else 'slot-open'))) %}
    {% set typ=type_map.get(s.consultationTypeId|string,{}) %}
    {% set booked_patients=appts|selectattr('slot_id','equalto',s.slotId)|list %}
    <article class="schedule-slot-card {{ status_class }}">
@@ -172,7 +330,7 @@
     <p class="schedule-consultation">{{ typ.get('type_name','Consultation') }}</p>
     <div class="schedule-capacity"><span>Capacity</span><strong>{{ booked }} / {{ capacity }} booked</strong></div>
     <div class="schedule-progress"><span style="width:{{ (booked / capacity * 100) if capacity else 0 }}%"></span></div>
-    {% if booked_patients %}<details class="schedule-patients"><summary>{{ booked_patients|length }} booked patient(s)</summary>{% for p in booked_patients %}<div class="patient-line"><strong>{{ p.patient_first_name }} {{ p.patient_last_name }}</strong><span>{{ p.patient_phone or 'Phone unavailable' }}</span></div>{% endfor %}</details>{% endif %}
+    {% if booked_patients %}<details class="schedule-patients"><summary>{{ booked_patients|length }} booked patient(s)</summary>{% for p in booked_patients %}<div class="patient-line"><strong>{{ p.patient_first_name }} {{ p.patient_last_name }}{% if p.reschedule_count|default(0)|int > 0 %} <span class="status-pill good">Rescheduled</span>{% endif %}</strong><span>{{ p.patient_phone or 'Phone unavailable' }}{% if p.reschedule_count|default(0)|int > 0 %} · Rescheduled {{ p.reschedule_count }} time{{ '' if p.reschedule_count|int == 1 else 's' }}{% endif %}</span></div>{% endfor %}</details>{% endif %}
    </article>
   {% endfor %}
   {% for b in blackouts %}
@@ -189,5 +347,108 @@
  {% endif %}
 </section>
 {% endif %}
-{% elif active=='appointments' %}<div class="empty-state"><div class="empty-icon">♡</div><h2>Appointments management</h2><p>Appointment listing and visit management are not available yet.</p><div class="disabled-actions"><button class="btn secondary" {% if not feature_flags.appointments %}disabled title="Not available yet"{% endif %}>Appointments list</button><button class="btn secondary" {% if not feature_flags.cancel_slot %}disabled title="Not available yet"{% endif %}>Cancel slot</button><button class="btn secondary" {% if not feature_flags.appointment_outcome %}disabled title="Not available yet"{% endif %}>Mark completed / no-show</button></div><p class="muted">These actions will become available when the appointment API is supported.</p></div>
+{% elif active=='appointments' %}
+<section class="panel doctor-appointments-panel">
+  <div class="doctor-appointments-heading">
+    <div><h2>Appointments</h2><p class="muted">Manage your patient bookings and refunds</p></div>
+    <a class="btn secondary" href="{{ url_for('doctor.appointments', view=appointment_view) }}">↻ Refresh</a>
+  </div>
+  <nav class="appointment-filter-nav" aria-label="Appointment views">
+    <a class="{{ 'active' if appointment_view == 'upcoming' else '' }}" href="{{ url_for('doctor.appointments', view='upcoming') }}">Upcoming</a>
+    <a class="{{ 'active' if appointment_view == 'today' else '' }}" href="{{ url_for('doctor.appointments', view='today') }}">Today</a>
+    <a class="{{ 'active' if appointment_view == 'completed' else '' }}" href="{{ url_for('doctor.appointments', view='completed') }}">Completed</a>
+    <a class="{{ 'active' if appointment_view == 'no_show' else '' }}" href="{{ url_for('doctor.appointments', view='no_show') }}">No Show</a>
+    <a class="{{ 'active' if appointment_view == 'cancelled' else '' }}" href="{{ url_for('doctor.appointments', view='cancelled') }}">Cancelled</a>
+    <a class="{{ 'active' if appointment_view == 'refunds' else '' }}" href="{{ url_for('doctor.appointments', view='refunds') }}">Refunds</a>
+  </nav>
+
+  {% if appointment_view == 'refunds' %}
+    <h3>Refund ledger</h3>
+    <p class="muted">Refund amounts recorded for appointments with you. These are ledger records, not payment transfers.</p>
+    {% if refunds_error %}<div class="error-card">{{ refunds_error }}</div>
+    {% elif refund_rows %}
+      <div class="doctor-appointments-table-wrap">
+        <table class="doctor-appointments-table refund-ledger-table">
+          <thead><tr><th>Patient</th><th>Appointment (IST)</th><th>Consultation fee</th><th>Cancelled by</th><th>Refund amount</th><th>Recorded</th></tr></thead>
+          <tbody>
+          {% for r in refund_rows %}
+            <tr>
+              <td><strong>{{ r.patient_first_name or 'Patient' }} {{ r.patient_last_name or '' }}</strong><small>{{ r.patient_email or '' }}</small></td>
+              <td>{{ r.start_at_ist|string|replace('T',' ') }}</td>
+              <td>₹{{ '%.2f'|format((r.original_fee or 0)|float) }}</td>
+              <td>{{ 'Doctor' if (r.cancellation_type|string|upper) == 'DOCTOR' else 'Patient' }}</td>
+              <td><strong>₹{{ '%.2f'|format((r.refund_amount or 0)|float) }}</strong><small>{{ r.refund_percentage or 0 }}% refund · {{ r.deduction_percentage|default(100 - (r.refund_percentage or 0)|float)|round(0)|int }}% deduction</small></td>
+              <td>{{ r.created_at|string|replace('T',' ') }}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state"><h3>No refunds recorded</h3><p>Refund ledger entries for your appointments will appear here.</p></div>
+    {% endif %}
+  {% else %}
+    {% if appointments_error %}<div class="error-card">{{ appointments_error }}</div>
+    {% elif appointments %}
+      <div class="doctor-appointments-table-wrap">
+        <table class="doctor-appointments-table">
+          <thead><tr><th>Patient</th><th>Date &amp; time (IST)</th><th>Consultation</th><th>Fee</th><th>Status</th><th>Action</th></tr></thead>
+          <tbody>
+          {% for a in appointments %}
+            {% set status = a.get('_display_status') or (a.status|string|upper) %}
+            <tr>
+              <td><strong>{{ a.patient_first_name or 'Patient' }} {{ a.patient_last_name or '' }}</strong><small>{{ a.patient_phone or a.patient_email or 'Contact unavailable' }}</small></td>
+              <td>{{ a.start_at_ist|string|replace('T',' ') }}<small>To {{ a.end_at_ist|string|replace('T',' ') }}</small></td>
+              <td>{{ a.consultation_type or 'Consultation' }}</td>
+              <td>₹{{ '%.2f'|format((a.consultation_fee or a.fee or 0)|float) }}</td>
+              <td><span class="status-pill {{ 'good' if status in ['CONFIRMED','COMPLETED'] else 'warning' if status == 'NO_SHOW' or status.startswith('CANCELLED') else 'muted-pill' }}">{{ 'Cancelled' if status.startswith('CANCELLED') else status|replace('_',' ')|title }}</span>{% if a.reschedule_count|default(0)|int > 0 %}<small class="cancellation-origin">Rescheduled {{ a.reschedule_count }} time{{ '' if a.reschedule_count|int == 1 else 's' }}</small>{% endif %}</td>
+              <td>
+                {% if status in ['UPCOMING', 'CONFIRMED'] %}
+                  <div class="appointment-outcome-actions">
+                    <form method="post" action="{{ url_for('doctor.appointment_outcome', appointment_id=a.appointment_id) }}" onsubmit="return confirm('Mark this appointment as completed?');">
+                      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                      <input type="hidden" name="outcome" value="COMPLETED">
+                      <button class="btn secondary small-btn" type="submit" {% if not a.get('_can_mark_outcome') %}disabled title="Available when the appointment start time is reached"{% endif %}>Completed</button>
+                    </form>
+                    <form method="post" action="{{ url_for('doctor.appointment_outcome', appointment_id=a.appointment_id) }}" onsubmit="return confirm('Mark this patient as no show?');">
+                      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                      <input type="hidden" name="outcome" value="NO_SHOW">
+                      <button class="btn warning-ghost small-btn" type="submit" {% if not a.get('_can_mark_outcome') %}disabled title="Available when the appointment start time is reached"{% endif %}>No Show</button>
+                    </form>
+                    {% if status == 'UPCOMING' or (a.get('_start_at') and a.get('_start_at') > now_ist) %}
+                    <form method="post" action="{{ url_for('doctor.cancel_appointment', appointment_id=a.appointment_id) }}" onsubmit="return confirm('Cancel this appointment? The applicable doctor cancellation refund will be recorded.');">
+                      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                      <button class="btn danger-ghost" type="submit">Cancel appointment</button>
+                    </form>
+                    {% endif %}
+                  </div>
+                {% else %}<span class="muted">—</span>{% endif %}
+              </td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state"><h3>No {{ appointment_view }} appointments</h3><p>Appointments matching this view will appear here.</p></div>
+    {% endif %}
+  {% endif %}
+</section>
+<style>
+.doctor-appointments-panel{width:100%;min-width:0}
+.doctor-appointments-heading{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:18px}
+.appointment-filter-nav{display:flex;gap:10px;flex-wrap:wrap;margin:18px 0 24px;padding-bottom:14px;border-bottom:1px solid var(--border,rgba(255,255,255,.12))}
+.appointment-filter-nav a{display:inline-flex;padding:10px 16px;border-radius:10px;text-decoration:none;color:var(--text,#eaf2f7);background:rgba(255,255,255,.04);border:1px solid var(--border,rgba(255,255,255,.12))}
+.appointment-filter-nav a.active{background:rgba(83,197,187,.16);border-color:#53c5bb;color:#53c5bb;font-weight:700}
+.doctor-appointments-table-wrap{width:100%;overflow-x:auto}
+.doctor-appointments-table{width:100%;min-width:850px;table-layout:auto;border-collapse:collapse}
+.doctor-appointments-table th,.doctor-appointments-table td{padding:14px 12px;text-align:left;vertical-align:middle;border-bottom:1px solid var(--border,rgba(255,255,255,.10));overflow-wrap:anywhere}
+.doctor-appointments-table th{font-size:.88rem;white-space:nowrap}
+.doctor-appointments-table td{font-size:.92rem}
+.doctor-appointments-table td small{display:block;margin-top:5px;color:var(--muted,#9db0bd);font-size:.8rem}
+.doctor-appointments-table .btn{white-space:nowrap}
+ .appointment-outcome-actions{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:7px}
+ .capacity-hint{display:block;margin-top:6px;font-weight:400;font-size:12px}.capacity-hint.field-error{color:var(--danger,#e5484d)}
+@media(max-width:900px){.doctor-appointments-table{min-width:950px}}
+</style>
 {% endif %}</div></main></div>{% endblock %}

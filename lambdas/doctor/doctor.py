@@ -1,4 +1,3 @@
-
 import json
 import logging
 import functools
@@ -59,6 +58,27 @@ def response(status, data):
         "headers": {"Content-Type": "application/json"},
         "body": json.dumps(data, default=str),
     }
+
+
+def booked_count_value(value):
+    """Convert numeric and legacy map/list bookedCount values to a seat count."""
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        raise ValueError("bookedCount must not be a boolean")
+    if isinstance(value, (int, float)):
+        return max(0, int(value))
+    if isinstance(value, dict):
+        for key in ("count", "booked", "bookedCount", "booked_count", "total"):
+            if key in value:
+                return booked_count_value(value[key])
+        for key in ("appointments", "bookings", "appointmentIds", "bookingIds"):
+            if key in value:
+                return booked_count_value(value[key])
+        return len(value)
+    if isinstance(value, (list, tuple, set)):
+        return len(value)
+    return max(0, int(value))
 
 
 @log_execution
@@ -189,8 +209,8 @@ def doctor_id_from_auth(connection, profile_id):
 
 
 @log_execution
-def refresh_generated_slots(doctor_id, start_date=None, days=30):
-    """Regenerate slots for this doctor."""
+def refresh_generated_slots(doctor_id, start_date=None, days=30, day_of_week=None):
+    """Regenerate slots for this doctor, optionally only on selected weekdays."""
 
     function_name = os.environ.get(
         "SLOT_MATERIALIZER_FUNCTION_NAME"
@@ -213,6 +233,9 @@ def refresh_generated_slots(doctor_id, start_date=None, days=30):
 
     if start_date:
         payload["start_date"] = str(start_date)[:10]
+    if day_of_week is not None:
+        weekdays = day_of_week if isinstance(day_of_week, (list, tuple, set)) else [day_of_week]
+        payload["day_of_week"] = sorted({int(day) for day in weekdays})
 
     logger.info(
         "Materializer step 1/4: invoking function=%s doctor_id=%s",
@@ -359,27 +382,20 @@ def get_profile(connection, doctor_id):
         if bucket:
 
             try:
-                s3_client.head_object(
-                    Bucket=bucket,
-                    Key=object_key,
+                # Generate a fresh browser-readable URL directly from the
+                # persisted S3 object key. A separate HeadObject call is not
+                # required to sign a GetObject request and can make the
+                # profile image disappear when HeadObject is denied.
+                profile["profile_photo_display_url"] = s3_client.generate_presigned_url(
+                    "get_object",
+                    Params={
+                        "Bucket": bucket,
+                        "Key": object_key,
+                    },
+                    ExpiresIn=3600,
                 )
-
-                profile["profile_photo_display_url"] = (
-                    s3_client.generate_presigned_url(
-                        "get_object",
-                        Params={
-                            "Bucket": bucket,
-                            "Key": object_key,
-                        },
-                        ExpiresIn=3600,
-                    )
-                )
-
             except Exception:
-                logger.exception(
-                    "Could not create/read doctor profile photo URL"
-                )
-
+                logger.exception("Could not create doctor profile photo URL")
                 profile["profile_photo_display_url"] = None
 
         else:
@@ -986,6 +1002,28 @@ def consultation_types(connection, doctor_id, method, data, item_id=None):
                     "message": "duration_minutes must be 1–120, capacity must be positive, and consultation_fee must be between ₹0 and ₹9,000"
                 })
 
+            cursor.execute(
+                """SELECT type_name, duration_minutes, capacity
+                   FROM consultation_types
+                   WHERE consultation_type_id = %s""",
+                (item_id,),
+            )
+            current_type = cursor.fetchone()
+            if not current_type:
+                return response(404, {"message": "Consultation type not found"})
+            final_name = updates.get("type_name", current_type["type_name"])
+            final_duration = int(updates.get("duration_minutes", current_type["duration_minutes"]))
+            final_capacity = int(updates.get("capacity", current_type["capacity"]))
+            if str(final_name).strip().lower() == "health camp session":
+                if final_duration != 60 or not 2 <= final_capacity <= 10:
+                    return response(400, {
+                        "message": "Health Camp Session must be 60 minutes with default capacity between 2 and 10"
+                    })
+            elif final_capacity != 1:
+                return response(400, {
+                    "message": "Only Health Camp Session may have capacity greater than 1"
+                })
+
             try:
                 cursor.execute(
                     f"UPDATE consultation_types SET {', '.join(f'{key} = %s' for key in updates)} WHERE consultation_type_id = %s",
@@ -1058,6 +1096,48 @@ def consultation_types(connection, doctor_id, method, data, item_id=None):
             })
 
     return response(405, {"message": "Method not allowed"})
+
+
+def has_overlapping_availability(
+    cursor,
+    doctor_id,
+    day_of_week,
+    start_time,
+    end_time,
+    effective_from,
+    effective_until=None,
+    exclude_availability_id=None,
+):
+    """Return True when another active weekly window overlaps this one.
+
+    A doctor has one DynamoDB slot per start time, so different consultation
+    types must not create simultaneous availability windows.
+    """
+    sql = """
+        SELECT availability_id
+        FROM doctor_availability
+        WHERE doctor_id = %s
+          AND day_of_week = %s
+          AND is_active = TRUE
+          AND start_time < %s
+          AND end_time > %s
+          AND effective_from <= COALESCE(%s, '9999-12-31')
+          AND (effective_until IS NULL OR effective_until >= %s)
+    """
+    params = [
+        doctor_id,
+        day_of_week,
+        end_time,
+        start_time,
+        effective_until,
+        effective_from,
+    ]
+    if exclude_availability_id is not None:
+        sql += " AND availability_id <> %s"
+        params.append(exclude_availability_id)
+    sql += " LIMIT 1"
+    cursor.execute(sql, tuple(params))
+    return cursor.fetchone() is not None
 
 
 @log_execution
@@ -1158,6 +1238,23 @@ def availability(connection, doctor_id, method, data, item_id=None):
             )
             if not cursor.fetchone():
                 return response(400, {"message": "Consultation type not found or inactive"})
+
+            if bool(data.get("is_active", True)) and has_overlapping_availability(
+                cursor,
+                doctor_id,
+                day,
+                data["start_time"],
+                data["end_time"],
+                data["effective_from"],
+                data.get("effective_until"),
+            ):
+                return response(409, {
+                    "message": (
+                        "This time overlaps another active availability window. "
+                        "A doctor can have only one consultation type scheduled at a time."
+                    )
+                })
+
             logger.info("Availability create step 4/7: inserting availability record into RDS")
             cursor.execute(
                 """
@@ -1185,7 +1282,7 @@ def availability(connection, doctor_id, method, data, item_id=None):
                 "Availability create step 7/7: starting synchronous slot refresh doctor_id=%s start_date=%s days=30",
                 doctor_id, effective_start,
             )
-            generation = refresh_generated_slots(doctor_id, effective_start, 30)
+            generation = refresh_generated_slots(doctor_id, effective_start, 30, day_of_week=day)
             logger.info("Availability slot refresh result: %s", generation.get("status"))
             return response(201, {
                 "message": "Availability created",
@@ -1248,6 +1345,23 @@ def availability(connection, doctor_id, method, data, item_id=None):
             if not cursor.fetchone():
                 return response(400, {"message": "Consultation type not found or inactive"})
 
+            if bool(merged.get("is_active", True)) and has_overlapping_availability(
+                cursor,
+                doctor_id,
+                merged["day_of_week"],
+                merged["start_time"],
+                merged["end_time"],
+                merged["effective_from"],
+                merged.get("effective_until"),
+                exclude_availability_id=item_id,
+            ):
+                return response(409, {
+                    "message": (
+                        "This time overlaps another active availability window. "
+                        "A doctor can have only one consultation type scheduled at a time."
+                    )
+                })
+
             updates = {key: merged[key] for key in updates}
 
             logger.info("Availability update step 3/6: updating RDS availability record")
@@ -1271,12 +1385,28 @@ def availability(connection, doctor_id, method, data, item_id=None):
             logger.info("Availability update step 4/6: committing RDS transaction")
             connection.commit()
             logger.info("Availability update step 5/6: invoking slot materializer")
-            generation = refresh_generated_slots(doctor_id, datetime.now(IST).date().isoformat(), 30)
+            generation = refresh_generated_slots(
+                doctor_id, datetime.now(IST).date().isoformat(), 30,
+                day_of_week={int(old_row["day_of_week"]), int(merged["day_of_week"])}
+            )
             logger.info("Availability update step 6/6: materializer status=%s", generation.get("status"))
             return response(200, {"message": "Availability updated", "slot_generation": generation})
 
         if method == "DELETE" and item_id:
-            logger.info("Availability delete step 1/4: deleting availability_id=%s for doctor_id=%s", item_id, doctor_id)
+            logger.info("Availability delete step 1/5: loading availability weekday")
+            cursor.execute(
+                """
+                SELECT day_of_week
+                FROM doctor_availability
+                WHERE availability_id = %s AND doctor_id = %s
+                """,
+                (item_id, doctor_id),
+            )
+            old_row = cursor.fetchone()
+            if not old_row:
+                return response(404, {"message": "Availability not found"})
+
+            logger.info("Availability delete step 2/5: deleting availability_id=%s for doctor_id=%s", item_id, doctor_id)
             cursor.execute(
                 """
                 DELETE FROM doctor_availability
@@ -1288,17 +1418,39 @@ def availability(connection, doctor_id, method, data, item_id=None):
             if deleted_rows == 0:
                 connection.rollback()
                 return response(404, {"message": "Availability not found"})
-            logger.info("Availability delete step 2/4: committing RDS transaction")
+            logger.info("Availability delete step 3/5: committing RDS transaction")
             connection.commit()
-            logger.info("Availability delete step 3/4: invoking slot materializer")
-            generation = refresh_generated_slots(doctor_id, datetime.now(IST).date().isoformat(), 30)
-            logger.info("Availability delete step 4/4: materializer status=%s", generation.get("status"))
+            logger.info("Availability delete step 4/5: invoking slot materializer")
+            generation = refresh_generated_slots(
+                doctor_id, datetime.now(IST).date().isoformat(), 30,
+                day_of_week=int(old_row["day_of_week"])
+            )
+            logger.info("Availability delete step 5/5: materializer status=%s", generation.get("status"))
             return response(200, {"message": "Availability deleted", "slot_generation": generation})
 
     return response(405, {"message": "Method not allowed"})
 
 
 @log_execution
+def cancel_blackout_waitlists(doctor_id, start_at_ist, end_at_ist):
+    """Cancel (and notify) the waitlists of slots inside a newly saved blackout.
+
+    Booked appointments are already blocked by the conflict check above; this
+    covers slots that are full only because a seat is held for a waitlist offer.
+    Runs only where the Lambda is wired to the waitlist tables, and never fails
+    the blackout, which is already saved.
+    """
+    if not os.environ.get("WAITLIST_TABLE_NAME"):
+        return None
+    try:
+        from lambdas.waitlist import waitlist as waitlist_service
+        return waitlist_service.cancel_for_doctor_window(
+            doctor_id, start_at_ist, end_at_ist, reason="BLACKOUT")
+    except Exception:
+        logger.exception("Blackout saved but its waitlists could not be cleared doctor_id=%s", doctor_id)
+        return {"error": "Waitlist clean-up failed; see the doctor Lambda logs."}
+
+
 def blackouts(connection, doctor_id, method, data, item_id=None):
     with connection.cursor() as cursor:
         if method == "GET":
@@ -1344,6 +1496,38 @@ def blackouts(connection, doctor_id, method, data, item_id=None):
             if not assigned_hospital:
                 return response(400, {"message": "No active hospital is assigned to your doctor profile. Contact the administrator."})
             hospital_id = int(assigned_hospital["hospital_id"])
+
+            # Never create a blackout over an appointment that a patient has
+            # already booked. The doctor must cancel those appointments first.
+            cursor.execute(
+                """
+                SELECT appointment_id
+                FROM appointments
+                WHERE doctor_id = %s
+                  AND status IN ('BOOKED', 'CONFIRMED')
+                  AND start_at_ist < %s
+                  AND end_at_ist > %s
+                ORDER BY start_at_ist
+                LIMIT 1
+                """,
+                (
+                    doctor_id,
+                    data["end_at_ist"],
+                    data["start_at_ist"],
+                ),
+            )
+            if cursor.fetchone():
+                connection.rollback()
+                return response(
+                    409,
+                    {
+                        "message": (
+                            "Patients have appointments during this time. "
+                            "Cancel them before adding a blackout."
+                        )
+                    },
+                )
+
             cursor.execute(
                 """
                 INSERT INTO doctor_blackouts
@@ -1362,10 +1546,12 @@ def blackouts(connection, doctor_id, method, data, item_id=None):
             except ValueError:
                 span = 1
             generation = refresh_generated_slots(doctor_id, start_day, max(1, min(span, 90)))
+            waitlist_cleanup = cancel_blackout_waitlists(doctor_id, data["start_at_ist"], data["end_at_ist"])
             return response(201, {
                 "message": "Blackout created",
                 "blackout_id": blackout_id,
                 "slot_generation": generation,
+                "waitlist_cleanup": waitlist_cleanup,
             })
 
         if method == "DELETE" and item_id:
@@ -1453,6 +1639,152 @@ def create_photo_upload(connection, doctor_id, data):
     })
 
 
+METRICS_FEE_SQL = "COALESCE(NULLIF(a.consultation_fee, 0), ct.consultation_fee)"
+# Same legacy fallback as the refund ledger API, so dashboard totals match it.
+METRICS_REFUND_SQL = f"""
+    CASE WHEN r.refund_amount > 0 THEN r.refund_amount
+         ELSE ROUND(COALESCE(NULLIF(r.original_fee, 0), {METRICS_FEE_SQL}) * r.refund_percentage / 100, 2)
+    END"""
+METRICS_LATEST_REFUND_JOIN = """
+    LEFT JOIN refund_ledger r ON r.refund_id = (
+        SELECT MAX(r2.refund_id) FROM refund_ledger r2 WHERE r2.appointment_id = a.appointment_id)"""
+WAITLIST_DEMAND_DAYS = 14
+WAITLIST_DEMAND_MAX_SLOTS = 25
+
+
+def _metrics_slots(doctor_id, lower, upper):
+    table = dynamodb.Table(os.environ.get("SLOTS_TABLE_NAME", "medislot-dev-slots"))
+    condition = Key("doctorId").eq(str(doctor_id)) & Key("slotTime").between(lower, upper)
+    result = table.query(KeyConditionExpression=condition)
+    items = result.get("Items", [])
+    while result.get("LastEvaluatedKey"):
+        result = table.query(KeyConditionExpression=condition, ExclusiveStartKey=result["LastEvaluatedKey"])
+        items.extend(result.get("Items", []))
+    for item in items:
+        item["bookedCount"] = booked_count_value(item.get("bookedCount", 0))
+    return items
+
+
+def _waiting_patients(slot_id):
+    from lambdas.common import repos
+    table = dynamodb.Table(os.environ["WAITLIST_TABLE_NAME"])
+    entries = repos.DynamoWaitlistRepo(table, None).entries_for_slot(slot_id)
+    return sum(1 for entry in entries if str(entry.get("status", "")).upper() in {"WAITING", "OFFERED"})
+
+
+def doctor_metrics(connection, doctor_id, now=None, slots_loader=None, waiting_loader=None):
+    """GET /doctors/metrics: revenue, outcomes, no-shows, utilisation and waitlist demand.
+
+    Every section is independent: one that cannot be computed is returned as
+    null (and logged) so the dashboard still shows the others.
+    """
+    from lambdas.common import dashboard_metrics as dm
+    now = now or datetime.now(ZoneInfo("Asia/Kolkata")).replace(tzinfo=None, microsecond=0)
+    slots_loader = slots_loader or _metrics_slots
+    waiting_loader = waiting_loader or _waiting_patients
+    result = {"generated_at": now.isoformat(timespec="seconds"), "currency": "INR",
+              "basis": "Recorded consultation fees, not payments received"}
+
+    def section(name, compute):
+        try:
+            result[name] = compute()
+        except Exception:
+            logger.exception("Doctor metric %s failed doctor_id=%s", name, doctor_id)
+            result[name] = None
+
+    def history_rows():
+        lower, upper = dm.query_window(now)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"""SELECT a.appointment_id, a.start_at_ist, a.status, {METRICS_FEE_SQL} AS fee,
+                           r.cancellation_type, r.original_fee, {METRICS_REFUND_SQL} AS refund_amount
+                    FROM appointments a
+                    JOIN consultation_types ct ON ct.consultation_type_id = a.consultation_type_id
+                    {METRICS_LATEST_REFUND_JOIN}
+                    WHERE a.doctor_id = %s AND a.start_at_ist >= %s AND a.start_at_ist < %s""",
+                (doctor_id, lower, upper),
+            )
+            return cursor.fetchall()
+
+    rows_cache = {}
+
+    def rows():
+        if "rows" not in rows_cache:
+            rows_cache["rows"] = history_rows()
+        return rows_cache["rows"]
+
+    def booked_ahead():
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"""SELECT COUNT(*) AS appointments, COALESCE(SUM({METRICS_FEE_SQL}), 0) AS amount
+                    FROM appointments a
+                    JOIN consultation_types ct ON ct.consultation_type_id = a.consultation_type_id
+                    WHERE a.doctor_id = %s AND a.status IN ('CONFIRMED', 'BOOKED') AND a.start_at_ist >= %s""",
+                (doctor_id, now),
+            )
+            row = cursor.fetchone() or {}
+        return {"appointments": int(row.get("appointments") or 0), "amount": dm.money(row.get("amount"))}
+
+    def outcomes_to_record():
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """SELECT COUNT(*) AS pending FROM appointments
+                   WHERE doctor_id = %s AND status IN ('CONFIRMED', 'BOOKED') AND end_at_ist <= %s""",
+                (doctor_id, now),
+            )
+            return int((cursor.fetchone() or {}).get("pending") or 0)
+
+    def cancellations():
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"""SELECT r.cancellation_type, COUNT(*) AS appointments,
+                           COALESCE(SUM({METRICS_REFUND_SQL}), 0) AS refunded
+                    FROM appointments a
+                    JOIN consultation_types ct ON ct.consultation_type_id = a.consultation_type_id
+                    {METRICS_LATEST_REFUND_JOIN}
+                    WHERE a.doctor_id = %s AND r.refund_id IS NOT NULL AND a.cancelled_at_ist >= %s
+                    GROUP BY r.cancellation_type""",
+                (doctor_id, now - timedelta(days=30)),
+            )
+            found = {str(row.get("cancellation_type") or "").upper(): row for row in cursor.fetchall()}
+        by = lambda kind: int((found.get(kind) or {}).get("appointments") or 0)
+        return {"by_patients": by("PATIENT"), "by_doctor": by("DOCTOR"),
+                "refunded": sum((dm.money(row.get("refunded")) for row in found.values()), dm.ZERO)}
+
+    def week_utilisation():
+        this_week = dm.week_start(now)
+        def bounds(start):
+            return (start.replace(tzinfo=None).isoformat() + "+05:30",
+                    (start + timedelta(days=6, hours=23, minutes=59, seconds=59)).isoformat() + "+05:30")
+        current = dm.utilisation(slots_loader(doctor_id, *bounds(this_week)))
+        previous = dm.utilisation(slots_loader(doctor_id, *bounds(this_week - timedelta(weeks=1))))
+        return {"this_week": current, "last_week": previous}
+
+    def waitlist_demand():
+        if not os.environ.get("WAITLIST_TABLE_NAME") and waiting_loader is _waiting_patients:
+            return None
+        upper = (now + timedelta(days=WAITLIST_DEMAND_DAYS)).isoformat() + "+05:30"
+        full = dm.full_upcoming_slots(slots_loader(doctor_id, now.isoformat() + "+05:30", upper), now)
+        busiest, total, slots_with_waiting = None, 0, 0
+        for slot in full[:WAITLIST_DEMAND_MAX_SLOTS]:
+            waiting = waiting_loader(str(slot["slotId"]))
+            if waiting:
+                total += waiting
+                slots_with_waiting += 1
+                if not busiest or waiting > busiest["waiting"]:
+                    busiest = {"slot_time": slot["slotTime"], "waiting": waiting}
+        return {"patients_waiting": total, "full_slots": slots_with_waiting, "busiest": busiest,
+                "days_ahead": WAITLIST_DEMAND_DAYS}
+
+    section("revenue", lambda: {**dm.revenue(rows(), now), "booked_ahead": booked_ahead()})
+    section("no_show", lambda: dm.no_show_rate(rows(), now))
+    section("outcomes_to_record", outcomes_to_record)
+    section("cancellations_30d", cancellations)
+    section("utilisation", week_utilisation)
+    section("waitlist_demand", waitlist_demand)
+    return dm.to_json(result)
+
+
 @log_execution
 def doctor_schedule(connection, doctor_id, query_params):
     """Return this doctor's generated slots for one IST calendar date."""
@@ -1476,12 +1808,18 @@ def doctor_schedule(connection, doctor_id, query_params):
             Key("doctorId").eq(str(doctor_id))
             & Key("slotTime").between(day_start, day_end)
         )
-        result = table.query(KeyConditionExpression=key_condition)
+        # Read bookedCount immediately after a booking, not from an eventually
+        # consistent Query result.
+        result = table.query(
+            KeyConditionExpression=key_condition,
+            ConsistentRead=True,
+        )
         slots = result.get("Items", [])
         while result.get("LastEvaluatedKey"):
             result = table.query(
                 KeyConditionExpression=key_condition,
                 ExclusiveStartKey=result["LastEvaluatedKey"],
+                ConsistentRead=True,
             )
             slots.extend(result.get("Items", []))
         # Old slots can remain in DynamoDB for audit/history after an availability
@@ -1491,6 +1829,8 @@ def doctor_schedule(connection, doctor_id, query_params):
             if str(item.get("status", "")).upper() != "INACTIVE"
         ]
         slots.sort(key=lambda item: item.get("slotTime", ""))
+        for item in slots:
+            item["bookedCount"] = booked_count_value(item.get("bookedCount", 0))
 
         # RDS is the system of record for booked appointments and patient details.
         with connection.cursor() as cursor:
@@ -1502,12 +1842,12 @@ def doctor_schedule(connection, doctor_id, query_params):
                     p.last_name AS patient_last_name,
                     p.phone AS patient_phone,
                     a.hospital_id, a.consultation_type_id,
-                    a.start_at_ist, a.end_at_ist, a.status
+                    a.start_at_ist, a.end_at_ist, a.status, a.reschedule_count
                 FROM appointments a
                 JOIN patients p ON p.patient_id = a.patient_id
                 WHERE a.doctor_id = %s
                   AND DATE(a.start_at_ist) = %s
-                  AND a.status = 'BOOKED'
+                  AND a.status IN ('BOOKED', 'CONFIRMED')
                 ORDER BY a.start_at_ist
                 """,
                 (int(doctor_id), target_date),
@@ -1650,8 +1990,10 @@ def public_doctor_slots(connection, doctor_id, query_params):
         & Key("slotTime").between(start_key, end_inclusive)
     )
     items = []
+    # Avoid showing a just-booked final seat as available to another patient.
     result = table.query(
         KeyConditionExpression=key_condition,
+        ConsistentRead=True,
     )
     items.extend(result.get("Items", []))
 
@@ -1659,15 +2001,39 @@ def public_doctor_slots(connection, doctor_id, query_params):
         result = table.query(
             KeyConditionExpression=key_condition,
             ExclusiveStartKey=result["LastEvaluatedKey"],
+            ConsistentRead=True,
         )
         items.extend(result.get("Items", []))
+
+    # RDS owns appointment state; DynamoDB owns atomic seat allocation.
+    # Do not expose a slot while the two disagree after a partial cancellation.
+    # The cancellation endpoint returns a retryable error until its atomic
+    # DynamoDB seat-release transaction has completed.
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT start_at_ist, COUNT(*) AS booked_count
+            FROM appointments
+            WHERE doctor_id = %s
+              AND status IN ('BOOKED', 'CONFIRMED')
+              AND start_at_ist >= %s
+              AND start_at_ist < %s
+            GROUP BY start_at_ist
+            """,
+            (int(doctor_id), datetime.combine(start_date, datetime.min.time()),
+             datetime.combine(end_date + timedelta(days=1), datetime.min.time())),
+        )
+        rds_booked_by_time = {
+            str(row["start_at_ist"])[:19].replace(" ", "T"): int(row["booked_count"])
+            for row in cursor.fetchall()
+        }
 
     now_ist = datetime.now(IST).replace(tzinfo=None).isoformat(timespec="seconds")
     slots = []
     for item in items:
         try:
             capacity = int(item.get("capacity", 1))
-            booked = int(item.get("bookedCount", 0))
+            booked = booked_count_value(item.get("bookedCount", 0))
         except (TypeError, ValueError):
             logger.warning(
                 "Skipping malformed slot counters doctor_id=%s slot_id=%s",
@@ -1675,14 +2041,72 @@ def public_doctor_slots(connection, doctor_id, query_params):
             )
             continue
 
-        if str(item.get("status", "")).upper() != "AVAILABLE":
-            continue
-        if item.get("isBlackout") is True or booked >= capacity:
-            continue
+        slot_status = str(item.get("status", "AVAILABLE")).upper()
+        slot_time_key = str(item.get("slotTime", ""))[:19]
+        rds_booked = rds_booked_by_time.get(slot_time_key, 0)
+        capacity_sync_pending = rds_booked != booked
+
+        if capacity_sync_pending:
+            logger.warning(
+                "Slot count mismatch doctor_id=%s slot_time=%s "
+                "rds_booked=%s dynamodb_booked=%s",
+                doctor_id,
+                slot_time_key,
+                rds_booked,
+                booked,
+            )
+
         if str(item.get("slotTime", ""))[:19] <= now_ist:
             continue
 
-        item["freeSeats"] = capacity - booked
+        # Keep blackout slots visible, but do not expose inactive or
+        # doctor-cancelled slots as bookable appointment choices.
+        blocked_statuses = {
+            "INACTIVE",
+            "SLOT_CANCELLED_BY_DOCTOR",
+            "CANCELLED",
+            "CANCELLING",
+        }
+        if slot_status in blocked_statuses:
+            continue
+
+        is_blackout = (
+            item.get("isBlackout") is True
+            or slot_status == "BLACKOUT"
+        )
+
+        # DynamoDB bookedCount is authoritative for atomic seat allocation.
+        # Never replace it with the RDS count merely to make the UI agree.
+        if is_blackout:
+            item["status"] = "BLACKOUT"
+        elif booked >= capacity:
+            item["status"] = "BOOKED"
+        elif booked > 0:
+            item["status"] = "PARTIALLY_BOOKED"
+        else:
+            item["status"] = "OPEN"
+
+        item["bookedCount"] = booked
+        item["capacity"] = capacity
+        item["freeSeats"] = max(0, capacity - booked)
+        item["capacitySyncPending"] = capacity_sync_pending
+        item["rdsBookedCount"] = rds_booked
+
+        # Slots stay visible during cross-store reconciliation, but booking
+        # is disabled until RDS and DynamoDB agree. The booking Lambda still
+        # performs the authoritative conditional DynamoDB seat reservation.
+        # Do not advertise a seat while RDS and DynamoDB disagree. DynamoDB
+        # remains the atomic allocation authority, but a stale lower counter
+        # could otherwise admit more bookings than the active RDS appointments.
+        # Once cancellation's idempotent release succeeds, both counts match
+        # and the released seat becomes bookable on the next availability read.
+        item["canBook"] = (
+            not capacity_sync_pending
+            and not is_blackout
+            and item["status"] in {"OPEN", "PARTIALLY_BOOKED"}
+            and item["freeSeats"] > 0
+            and slot_status not in blocked_statuses
+        )
         slots.append(item)
 
     slots.sort(key=lambda item: item.get("slotTime", ""))
@@ -1723,7 +2147,7 @@ def lambda_handler(event, context):
 
         reserved = {
             "profile", "photo", "schedule", "availability", "blackouts",
-            "consultation-types", "appointments", "slots", "specialisations",
+            "consultation-types", "appointments", "slots", "specialisations", "metrics",
         }
         is_public_detail = (
             len(parts) == 2 and parts[0] == "doctors" and parts[1] not in reserved
@@ -1786,6 +2210,9 @@ def lambda_handler(event, context):
 
             if request_path == "/doctors/schedule" and method == "GET":
                 return doctor_schedule(connection, doctor_id, query_params)
+
+            if request_path == "/doctors/metrics" and method == "GET":
+                return response(200, doctor_metrics(connection, doctor_id))
 
             if len(parts) >= 2 and parts[0] == "doctors":
                 resource = parts[1]

@@ -230,6 +230,10 @@ def lambda_handler(event, context):
         if role != "patient":
             return response(403, {"message": "Patient access required"})
 
+        if method == "GET" and path.rstrip("/") == "/patients/me/waitlists":
+            from lambdas.waitlist import waitlist as waitlist_module
+            return response(200, {"waitlists": waitlist_module.list_for_patient(patient_id)})
+
         is_deactivate = method == "DELETE" and path.rstrip("/") == "/patients"
         is_booking_history = (
             method == "GET"
@@ -286,7 +290,13 @@ def lambda_handler(event, context):
                         a.end_at_ist,
                         a.timezone,
                         a.status,
+                        a.reschedule_count,
+                        a.outcome_at_ist,
+                        COALESCE(NULLIF(a.consultation_fee, 0), ct.consultation_fee) AS appointment_fee,
                         a.created_at,
+                        (SELECT r.cancellation_type FROM refund_ledger r
+                         WHERE r.appointment_id = a.appointment_id
+                         ORDER BY r.refund_id DESC LIMIT 1) AS cancellation_type,
                         d.doctor_id,
                         d.first_name AS doctor_first_name,
                         d.last_name AS doctor_last_name,
@@ -297,7 +307,7 @@ def lambda_handler(event, context):
                         h.city,
                         ct.type_name AS consultation_type,
                         ct.duration_minutes,
-                        ct.consultation_fee,
+                        COALESCE(NULLIF(a.consultation_fee, 0), ct.consultation_fee) AS consultation_fee,
                         (
                             SELECT GROUP_CONCAT(DISTINCT s.specialisation_name
                                 ORDER BY s.specialisation_name SEPARATOR ', ')
